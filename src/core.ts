@@ -1,4 +1,6 @@
 import AjvModule from "ajv";
+import Ajv2019 from "ajv/dist/2019.js";
+import Ajv2020 from "ajv/dist/2020.js";
 import formats from "ajv-formats";
 import patch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
@@ -12,6 +14,11 @@ export interface Request {
   revision: string;
   patch: Operation[];
 }
+export interface BatchRequest {
+  version: 1;
+  changes: Request[];
+}
+export type ChangeRequest = Request | BatchRequest;
 export interface Plan extends Request {
   before: Json;
   after: Json;
@@ -85,7 +92,15 @@ export function assertJson(value: unknown, depth = 0): asserts value is Json {
   ) {
     throw new Error("Expected a JSON value");
   }
-  for (const [key, child] of Object.entries(value)) {
+  const entries = Object.entries(value);
+  if (
+    Array.isArray(value) &&
+    (entries.length !== value.length ||
+      entries.some(([key], index) => key !== String(index)))
+  ) {
+    throw new Error("Expected a dense JSON array");
+  }
+  for (const [key, child] of entries) {
     if (forbidden.has(key)) throw new Error("Unsupported JSON property name");
     assertJson(child, depth + 1);
   }
@@ -107,9 +122,20 @@ export function revision(data: Json): Promise<string> {
 
 export function schemaValidator(schema: Json) {
   // Each schema gets its own registry so separate collections can use the same $id.
-  const compiler = new Ajv({
+  const dialect =
+    schema && typeof schema === "object" && !Array.isArray(schema)
+      ? schema.$schema
+      : undefined;
+  const Compiler =
+    dialect === "https://json-schema.org/draft/2020-12/schema"
+      ? Ajv2020.Ajv2020
+      : dialect === "https://json-schema.org/draft/2019-09/schema"
+        ? Ajv2019.Ajv2019
+        : Ajv;
+  const compiler = new Compiler({
     strict: true,
     strictRequired: false,
+    allowUnionTypes: true,
     ownProperties: true,
   });
   formats.default(compiler);
@@ -164,17 +190,96 @@ export function normalizeRequest(input: unknown): Request {
   return input;
 }
 
-export function parseRequest(text: string): Request {
+function requestJson(text: string): unknown {
   if (new TextEncoder().encode(text).length > 1_000_000)
     throw new Error("Request exceeds 1 MB");
   const source = text.trim();
-  if (source.startsWith("{")) return normalizeRequest(JSON.parse(source));
+  if (source.startsWith("{")) return JSON.parse(source);
   const blocks = fromMarkdown(source).children.filter(
     (node) => node.type === "code" && node.lang === "json",
   );
   if (blocks.length !== 1 || blocks[0].type !== "code")
     throw new Error("Expected one fenced JSON request");
-  return normalizeRequest(JSON.parse(blocks[0].value));
+  return JSON.parse(blocks[0].value);
+}
+
+export function parseRequest(text: string): Request {
+  return normalizeRequest(requestJson(text));
+}
+
+export function normalizeChange(input: unknown): ChangeRequest {
+  assertJson(input);
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    !Object.hasOwn(input, "changes")
+  ) {
+    return normalizeRequest(input);
+  }
+  const { version, changes } = input;
+  if (
+    version !== 1 ||
+    Object.keys(input).length !== 2 ||
+    !Array.isArray(changes) ||
+    changes.length < 1 ||
+    changes.length > 8
+  ) {
+    throw new Error(
+      "Expected a version 1 batch containing one to eight requests",
+    );
+  }
+  const requests = changes.map(normalizeRequest);
+  if (
+    new Set(requests.map((item) => item.collection)).size !== requests.length
+  ) {
+    throw new Error("A batch may include each collection only once");
+  }
+  if (requests.reduce((total, item) => total + item.patch.length, 0) > 1000) {
+    throw new Error("A batch may include up to 1000 patch operations");
+  }
+  return { version: 1, changes: requests };
+}
+
+export function parseChange(text: string): ChangeRequest {
+  return normalizeChange(requestJson(text));
+}
+
+export function requestMarkdown(input: unknown): string {
+  return `<!-- viaissue:request -->\n\n\`\`\`json\n${jsonText(normalizeChange(input))}\`\`\`\n`;
+}
+
+export function requestIssueUrl(repository: string, input: unknown): URL {
+  const url = new URL(repository);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    !/^\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/?$/.test(url.pathname)
+  ) {
+    throw new Error("Expected an HTTPS GitHub repository URL");
+  }
+  url.pathname = url.pathname.replace(/\/$/, "") + "/issues/new";
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("template", "viaissue-json.md");
+  url.searchParams.set("body", requestMarkdown(input));
+  return url;
+}
+
+export async function planBatch(
+  sources: Record<string, { data: Json; schema: Json }>,
+  input: unknown,
+): Promise<{ version: 1; changes: Plan[] }> {
+  const request = structuredClone(normalizeChange(input));
+  const plans: Plan[] = [];
+  for (const item of "changes" in request ? request.changes : [request]) {
+    if (!Object.hasOwn(sources, item.collection))
+      throw new Error("Unknown collection");
+    const source = sources[item.collection];
+    plans.push(await plan(source.data, source.schema, item));
+  }
+  return { version: 1, changes: plans };
 }
 
 export async function diff(
@@ -190,15 +295,17 @@ export async function diff(
     typeof before === "object" &&
     typeof after === "object" &&
     Array.isArray(before) === Array.isArray(after);
+  const base = revision(before);
+  const operations = containers
+    ? patch.compare(before, after)
+    : Object.is(before, after)
+      ? []
+      : [{ op: "replace", path: "", value: structuredClone(after) }];
   return normalizeRequest({
     version: 1,
     collection,
-    revision: await revision(before),
-    patch: containers
-      ? patch.compare(before, after)
-      : Object.is(before, after)
-        ? []
-        : [{ op: "replace", path: "", value: after }],
+    revision: await base,
+    patch: operations,
   });
 }
 
@@ -209,9 +316,10 @@ export async function plan(
 ): Promise<Plan> {
   const request = structuredClone(normalizeRequest(input));
   assertJson(data);
-  if (request.revision !== (await revision(data)))
+  const before = structuredClone(data);
+  if (request.revision !== (await revision(before)))
     throw new Error("Conflict: data revision changed");
-  let after = structuredClone(data);
+  let after = structuredClone(before);
   for (const [index, operation] of request.patch.entries()) {
     try {
       // RFC 6902 array indices are canonical; some engines accept leading zeroes.
@@ -252,13 +360,13 @@ export async function plan(
     }
   }
   assertJson(after);
-  if (new TextEncoder().encode(JSON.stringify(after)).length > 8_000_000)
+  if (new TextEncoder().encode(jsonText(after)).length > 8_000_000)
     throw new Error("Output data exceeds 8 MB");
   schemaValidator(schema)(after);
   return {
     ...request,
-    before: structuredClone(data),
+    before,
     after,
-    changed: JSON.stringify(data) !== JSON.stringify(after),
+    changed: JSON.stringify(before) !== JSON.stringify(after),
   };
 }

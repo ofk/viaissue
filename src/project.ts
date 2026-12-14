@@ -14,12 +14,13 @@ import { dirname, join } from "node:path";
 import { parse, stringify } from "yaml";
 import AjvModule from "ajv";
 import { assertJson, jsonText, plan, schemaValidator } from "./core.js";
-import type { Json, Request } from "./core.js";
+import type { ChangeRequest, Json } from "./core.js";
 
 export interface FormConfig {
   collection: string;
   target: string;
   id?: string;
+  idStrategy?: "provided" | "uuid";
   operations: ("add" | "update" | "delete")[];
   fields: string[];
   widgets?: Record<string, "input" | "textarea" | "json">;
@@ -28,7 +29,10 @@ export interface Config {
   version: 1;
   collections: Record<string, { file: string; schema: string }>;
   policy?: { mode: "trusted" | "open" | "manual" };
-  persistence?: { strategy: "commit" | "pull-request" };
+  persistence?: {
+    strategy: "commit" | "pull-request";
+    autoMerge?: "merge" | "squash" | "rebase";
+  };
   forms?: Record<string, FormConfig>;
 }
 
@@ -55,15 +59,20 @@ const check = new AjvModule.Ajv({ ownProperties: true }).compile<Config>(
       policy: object({ mode: { enum: ["trusted", "open", "manual"] } }, [
         "mode",
       ]),
-      persistence: object({ strategy: { enum: ["commit", "pull-request"] } }, [
-        "strategy",
-      ]),
+      persistence: object(
+        {
+          strategy: { enum: ["commit", "pull-request"] },
+          autoMerge: { enum: ["merge", "squash", "rebase"] },
+        },
+        ["strategy"],
+      ),
       forms: mapping(
         object(
           {
             collection: string,
             target: { type: "string" },
             id: string,
+            idStrategy: { enum: ["provided", "uuid"] },
             operations: {
               type: "array",
               items: { enum: ["add", "update", "delete"] },
@@ -97,7 +106,9 @@ export async function safePath(
   if (
     parts.some(
       (part) =>
-        !/^(?:[a-zA-Z0-9_][a-zA-Z0-9._-]*|\.github)$/.test(part) ||
+        !/^(?:[a-zA-Z0-9_][a-zA-Z0-9._-]*|\.github|\.viaissue-apply\.json)$/.test(
+          part,
+        ) ||
         part.endsWith(".") ||
         /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
     )
@@ -154,6 +165,12 @@ function validateConfig(value: unknown): Config {
     throw new Error(
       `Invalid configuration: ${check.errors?.[0]?.instancePath || "/"}`,
     );
+  if (
+    value.persistence?.autoMerge &&
+    value.persistence.strategy !== "pull-request"
+  ) {
+    throw new Error("persistence.autoMerge requires the pull-request strategy");
+  }
   const entries = Object.values(value.collections);
   const files = new Set<string>();
   const schemas = new Set<string>();
@@ -185,10 +202,12 @@ function validateConfig(value: unknown): Config {
   return value;
 }
 
+function parseConfig(text: string): Config {
+  return validateConfig(parse(text, { maxAliasCount: 0 }));
+}
+
 export async function config(root: string): Promise<Config> {
-  return validateConfig(
-    parse(await read(root, "viaissue.yml", 256_000), { maxAliasCount: 0 }),
-  );
+  return parseConfig(await read(root, "viaissue.yml", 256_000));
 }
 
 export async function collection(root: string, settings: Config, name: string) {
@@ -201,6 +220,7 @@ export async function collection(root: string, settings: Config, name: string) {
   ]);
   return {
     file,
+    schemaPath: schema,
     data: parseJson(dataText),
     schema: parseJson(schemaText),
     dataText,
@@ -212,10 +232,14 @@ export async function create(
   root: string,
   relative: string,
   content: string,
+  mode = 0o666,
 ): Promise<void> {
   const path = await safePath(root, relative);
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(await safePath(root, relative), content, { flag: "wx" });
+  await writeFile(await safePath(root, relative), content, {
+    flag: "wx",
+    mode,
+  });
 }
 
 export async function replace(
@@ -254,32 +278,162 @@ export async function withLock<T>(
   }
 }
 
-export async function apply(
+export async function planProject(
   root: string,
-  resolve: (settings: Config) => Promise<Request>,
+  settings: Config,
+  request: ChangeRequest,
 ) {
+  const plans = [];
+  for (const item of "changes" in request ? request.changes : [request]) {
+    const source = await collection(root, settings, item.collection);
+    try {
+      const result = await plan(source.data, source.schema, item);
+      plans.push({ source, result });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Conflict:")) {
+        throw new Error(`Conflict: ${item.collection} data revision changed`);
+      }
+      throw error;
+    }
+  }
+  return plans;
+}
+
+const applyJournal = ".viaissue-apply.json";
+type LocalWrite = { path: string; before: string; after: string };
+
+async function rollback(root: string, writes: LocalWrite[]) {
+  const current = await Promise.all(
+    writes.map((write) => read(root, write.path)),
+  );
+  if (
+    writes.some(
+      (write, index) =>
+        current[index] !== write.before && current[index] !== write.after,
+    )
+  ) {
+    throw new Error(
+      "A file changed outside the transaction. Inspect .viaissue-apply.json before recovering.",
+    );
+  }
+  for (const [index, write] of writes.entries()) {
+    if (current[index] !== write.before)
+      await replace(root, write.path, write.before, write.after);
+  }
+  await rm(await safePath(root, applyJournal));
+}
+
+export async function recoverApply(root: string) {
   return withLock(root, async () => {
+    const raw = parseJson(await read(root, applyJournal, 64_000_000));
     const settings = await config(root);
-    const request = await resolve(settings);
-    const source = await collection(root, settings, request.collection);
-    const result = await plan(source.data, source.schema, request);
-    if (result.changed)
-      await replace(root, source.file, jsonText(result.after), source.dataText);
-    return result;
+    const paths = new Set(
+      Object.values(settings.collections).map((collection) => collection.file),
+    );
+    if (
+      !Array.isArray(raw) ||
+      raw.length < 2 ||
+      raw.length > 8 ||
+      raw.some(
+        (item) =>
+          !item ||
+          typeof item !== "object" ||
+          Array.isArray(item) ||
+          typeof item.path !== "string" ||
+          !paths.has(item.path) ||
+          typeof item.before !== "string" ||
+          typeof item.after !== "string",
+      ) ||
+      new Set(raw.map((item) => (item as LocalWrite).path)).size !== raw.length
+    ) {
+      throw new Error(
+        "Invalid local apply journal or changed collection settings",
+      );
+    }
+    await rollback(root, raw as LocalWrite[]);
   });
 }
 
-export async function scaffoldConfig(root: string): Promise<void> {
-  await create(
-    root,
-    "viaissue.yml",
-    stringify({
-      version: 1,
-      collections: {},
-      policy: { mode: "trusted" },
-      persistence: { strategy: "commit" },
-    }),
-  );
+export async function apply(
+  root: string,
+  resolve: (settings: Config) => Promise<ChangeRequest>,
+) {
+  return withLock(root, async () => {
+    const pending = await lstat(await safePath(root, applyJournal)).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      },
+    );
+    if (pending)
+      throw new Error(
+        "A local apply was interrupted. Run viaissue apply --recover.",
+      );
+    const original = await read(root, "viaissue.yml", 256_000);
+    const settings = parseConfig(original);
+    const request = await resolve(settings);
+    const plans = await planProject(root, settings, request);
+    const writes = plans
+      .filter(({ result }) => result.changed)
+      .map(({ source, result }) => ({
+        path: source.file,
+        before: source.dataText,
+        after: jsonText(result.after),
+      }));
+    if ((await read(root, "viaissue.yml", 256_000)) !== original)
+      throw new Error("Conflict: configuration changed");
+    for (const { source } of plans) {
+      if (
+        (await read(root, source.schemaPath, 512_000)) !== source.schemaText ||
+        (await read(root, source.file)) !== source.dataText
+      )
+        throw new Error(`Conflict: ${source.file} or its schema changed`);
+    }
+    if (writes.length === 1) {
+      const [write] = writes;
+      await replace(root, write.path, write.after, write.before);
+    }
+    if (writes.length > 1) {
+      const journal = jsonText(writes);
+      if (Buffer.byteLength(journal) > 64_000_000)
+        throw new Error("Local transaction exceeds 64 MB");
+      await create(root, applyJournal, journal, 0o600);
+      const completed: LocalWrite[] = [];
+      try {
+        for (const write of writes) {
+          await replace(root, write.path, write.after, write.before);
+          completed.push(write);
+        }
+      } catch (error) {
+        try {
+          await rollback(root, completed.reverse());
+        } catch {
+          throw new Error(
+            "Apply stopped before rollback completed. Inspect .viaissue-apply.json and run viaissue apply --recover.",
+          );
+        }
+        throw error;
+      }
+      await rm(await safePath(root, applyJournal));
+    }
+    const results = plans.map(({ result }) => result);
+    return "changes" in request
+      ? { version: 1 as const, changes: results }
+      : results[0];
+  });
+}
+
+export async function scaffoldConfig(
+  root: string,
+  options: Pick<Config, "policy" | "persistence"> = {},
+): Promise<void> {
+  const settings = validateConfig({
+    version: 1,
+    collections: {},
+    policy: options.policy ?? { mode: "trusted" },
+    persistence: options.persistence ?? { strategy: "commit" },
+  });
+  await create(root, "viaissue.yml", stringify(settings));
 }
 
 export async function scaffoldData(

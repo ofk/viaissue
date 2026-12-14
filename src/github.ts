@@ -1,14 +1,14 @@
 import { request as octokit } from "@octokit/request";
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { digest, jsonText, plan, schemaValidator } from "./core.js";
+import { digest, jsonText } from "./core.js";
+import { checkPersistence, status } from "./github-rules.js";
+import type { Repository } from "./github-rules.js";
 import { isIssueRequest, resolveInput } from "./input.js";
-import { collection, config, read } from "./project.js";
+import { config, planProject, read } from "./project.js";
 
 type ApiParameters = Record<string, unknown>;
-type Repository = { default_branch: string; private: boolean };
 type User = { login: string; type: string };
-type Issue = {
+export type Issue = {
   body: string | null;
   state: string;
   user: User | null;
@@ -17,23 +17,23 @@ type Issue = {
 type Comment = { body: string; user: User | null };
 type Pull = {
   number: number;
-  html_url: string;
+  node_id: string;
+  auto_merge?: { merge_method: string } | null;
   state: string;
   head: { sha: string };
 };
-type Receipt = {
+type PersistedFile = { file: string; dataHash: string };
+export type Receipt = {
   issue: number;
   approval: string;
   base: string;
-  dataHash: string;
-  file: string;
-};
+} & (PersistedFile | { files: PersistedFile[] });
 
 export interface GitHubApi {
   call<T>(route: string, params?: ApiParameters): Promise<T>;
 }
 
-interface Context {
+export interface Context {
   root: string;
   repository: string;
   head: string;
@@ -41,22 +41,25 @@ interface Context {
   verifyTracked?: (paths: string[]) => Promise<void>;
 }
 
-type Trigger = { issue: number; approvalId?: number; reconcile?: boolean };
+export type Trigger = {
+  issue: number;
+  approvalId?: number;
+  reconcile?: boolean;
+  quiet?: boolean;
+};
 const writers = new Set(["admin", "maintain", "write"]);
-const approvalPattern = /^\/viaissue approve ([a-f0-9]{64})$/;
-const issueNumber = (value: unknown): number => {
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < 1)
+export const approvalPattern = /^\/viaissue approve ([a-f0-9]{64})$/;
+export const issueNumber = (value: unknown): number => {
+  const number =
+    typeof value === "string" && /^[1-9]\d*$/.test(value)
+      ? Number(value)
+      : value;
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1)
     throw new Error("Expected a positive issue number");
   return number;
 };
-const receiptFile = (issue: number) =>
+export const receiptFile = (issue: number) =>
   `.github/viaissue/receipts/${issue}.json`;
-const sha = /^[a-f0-9]{40}$/;
-
-function status(error: unknown) {
-  return (error as { status?: number } | null)?.status;
-}
 
 function repoParts(repository: string) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository))
@@ -65,7 +68,7 @@ function repoParts(repository: string) {
   return { owner, repo };
 }
 
-function git(root: string, ...args: string[]) {
+export function git(root: string, ...args: string[]) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 }
 
@@ -78,7 +81,20 @@ export function githubContext(root: string): Context {
   const parts = repoParts(repository);
   const token = process.env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is required");
-  const endpoint = process.env.GITHUB_API_URL ?? "https://api.github.com";
+  const endpoint = (
+    process.env.GITHUB_API_URL ?? "https://api.github.com"
+  ).replace(/\/$/, "");
+  const graphqlUrl =
+    process.env.GITHUB_GRAPHQL_URL ??
+    endpoint.replace(/\/v3$/, "") + "/graphql";
+  for (const value of [endpoint, graphqlUrl]) {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) {
+      throw new Error(
+        "GitHub API URLs must use HTTPS without embedded credentials",
+      );
+    }
+  }
   const client = octokit.defaults({
     baseUrl: endpoint,
     headers: { authorization: `Bearer ${token}` },
@@ -109,9 +125,10 @@ export function githubContext(root: string): Context {
     },
     api: {
       async call<T>(route: string, params?: ApiParameters) {
+        const graphql = route === "POST /graphql";
         const result = await client(
-          route,
-          route === "POST /graphql" ? params : { ...parts, ...params },
+          graphql ? `POST ${graphqlUrl}` : route,
+          graphql ? params : { ...parts, ...params },
         );
         return result.data as T;
       },
@@ -133,7 +150,7 @@ async function permission(api: GitHubApi, user: User | null) {
   return writers.has(result.permission);
 }
 
-export async function setupGitHub({ api, head }: Context) {
+export async function latestGitHub(api: GitHubApi) {
   const repo = await api.call<Repository>("GET /repos/{owner}/{repo}");
   const current = await api.call<{ object: { sha: string } }>(
     "GET /repos/{owner}/{repo}/git/ref/{ref}",
@@ -141,7 +158,15 @@ export async function setupGitHub({ api, head }: Context) {
       ref: `heads/${repo.default_branch}`,
     },
   );
-  if (head !== current.object.sha)
+  return { repo, sha: current.object.sha };
+}
+
+export async function setupGitHub({
+  api,
+  head,
+}: Pick<Context, "api" | "head">) {
+  const { repo, sha } = await latestGitHub(api);
+  if (head !== sha)
     throw new Error(
       "Checkout the latest default branch before running ViaIssue",
     );
@@ -240,6 +265,8 @@ export async function runIssue(context: Context, trigger: Trigger) {
   const settings = await config(root);
   const mode = settings.policy?.mode ?? "trusted";
   const strategy = settings.persistence?.strategy ?? "commit";
+  const method = settings.persistence?.autoMerge;
+  await checkPersistence(api, repo, strategy, method);
 
   const getPull = async () =>
     (
@@ -249,64 +276,50 @@ export async function runIssue(context: Context, trigger: Trigger) {
         base: repo.default_branch,
       })
     )[0];
-  if (strategy === "pull-request") {
-    const existing = await getPull();
-    if (existing) {
-      if (trigger.reconcile)
-        await notify(
-          `ViaIssue already proposed this request in PR #${existing.number}. Check its merge status.`,
-        );
-      return "proposed";
+  const proposal = strategy === "pull-request" ? await getPull() : undefined;
+  if (proposal && (!method || proposal.state !== "open")) {
+    if (trigger.reconcile && !trigger.quiet) {
+      await notify(
+        `ViaIssue already proposed this request in PR #${proposal.number}.`,
+      );
     }
-    // A successful branch commit may have been followed by failed PR creation.
-    const saved = await api
-      .call<{ content?: string; encoding?: string }>(
-        "GET /repos/{owner}/{repo}/contents/{path}",
-        { path: marker, ref: branch },
-      )
-      .catch((error: unknown) => {
-        if (status(error) === 404) return undefined;
-        throw error;
-      });
-    if (saved) {
-      const prior = JSON.parse(
-        Buffer.from(saved.content ?? "", "base64").toString("utf8"),
-      ) as Receipt;
-      if (prior.issue !== issue_number || prior.base !== head)
-        throw new Error("Stale proposal branch. Submit a fresh issue.");
-    }
+    return "proposed";
   }
 
-  let source;
-  let result;
+  let plans;
   try {
     const request = await resolveInput(root, settings, body);
-    source = await collection(root, settings, request.collection);
-    await context.verifyTracked?.([
-      source.file,
-      settings.collections[request.collection].schema,
-    ]);
-    result = await plan(source.data, source.schema, request);
+    plans = await planProject(root, settings, request);
+    await context.verifyTracked?.(
+      plans.flatMap(({ source }) => [source.file, source.schemaPath]),
+    );
   } catch (error) {
     const reason =
       error instanceof Error && error.message.startsWith("Conflict:")
         ? "The data revision is stale. Generate a fresh request and edit the issue."
         : "The request failed validation. Run `viaissue plan issue.md` locally with the issue body to see details.";
-    await notify(reason);
+    if (!trigger.quiet) await notify(reason);
     return "invalid";
   }
-  if (!result.changed) {
-    await notify("ViaIssue found no data changes to apply.");
+  const updates = plans.filter(({ result }) => result.changed);
+  if (!updates.length) {
+    if (!trigger.quiet)
+      await notify("ViaIssue found no data changes to apply.");
     return "unchanged";
   }
+  const operations = plans.flatMap(({ result }) => result.patch);
+  const proposed =
+    plans.length === 1
+      ? plans[0].result.after
+      : plans.map(({ result }) => result.after);
   const approval = await digest(
     JSON.stringify([
       repository,
       issue_number,
       head,
       body,
-      result.patch,
-      result.after,
+      operations,
+      proposed,
     ]),
   );
   const approvalCommand = `/viaissue approve ${approval}`;
@@ -323,7 +336,7 @@ export async function runIssue(context: Context, trigger: Trigger) {
       (await permission(api, comment.user));
   }
   if (!approved && trigger.reconcile) {
-    for (let page = 1; page <= 10 && !approved; page++) {
+    for (let page = 1; !approved; page++) {
       const comments = await api.call<Comment[]>(
         "GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
         {
@@ -345,9 +358,10 @@ export async function runIssue(context: Context, trigger: Trigger) {
     }
   }
   if (!approved) {
-    await notify(
-      `ViaIssue validated ${result.patch.length} operation(s). A repository writer can review the change locally with \`viaissue plan issue.md\` at \`${head}\` and approve this exact plan with:\n\n\`\`\`text\n${approvalCommand}\n\`\`\``,
-    );
+    if (!trigger.quiet)
+      await notify(
+        `ViaIssue validated ${operations.length} operation(s) across ${plans.length} collection(s). A repository writer can review the change locally with \`viaissue plan issue.md\` at \`${head}\` and approve this exact plan with:\n\n\`\`\`text\n${approvalCommand}\n\`\`\``,
+      );
     return "awaiting-approval";
   }
   if (mode === "open" && !repo.private)
@@ -360,16 +374,32 @@ export async function runIssue(context: Context, trigger: Trigger) {
   ) {
     throw new Error("Issue changed during review. Reconcile the latest issue.");
   }
-  const contents = jsonText(result.after);
+  const dataFiles = updates.map(({ source, result }) => ({
+    path: source.file,
+    contents: jsonText(result.after),
+  }));
+  if (
+    dataFiles.reduce(
+      (total, file) => total + Buffer.byteLength(file.contents),
+      0,
+    ) > 8_000_000
+  ) {
+    throw new Error("GitHub transaction data exceeds 8 MB");
+  }
+  const digests = await Promise.all(
+    dataFiles.map(async (file) => ({
+      file: file.path,
+      dataHash: await digest(file.contents),
+    })),
+  );
   const receiptData: Receipt = {
     issue: issue_number,
     approval,
     base: head,
-    dataHash: await digest(contents),
-    file: source.file,
+    ...(digests.length === 1 ? digests[0] : { files: digests }),
   };
   const files = [
-    { path: source.file, contents },
+    ...dataFiles,
     { path: marker, contents: jsonText(receiptData) },
   ];
   if (strategy === "commit") {
@@ -385,6 +415,20 @@ export async function runIssue(context: Context, trigger: Trigger) {
     return "applied";
   }
 
+  const finish = async (pr: Pull, method: "merge" | "squash" | "rebase") => {
+    const result = await finishProposal(context, pr, files, method, notify);
+    if (result !== "merged") return result;
+    const latest = await latestGitHub(api);
+    if ((await remoteFile(api, marker, latest.sha)) !== jsonText(receiptData)) {
+      throw new Error(
+        "GitHub reported a merge but the receipt could not be confirmed. Reconcile the issue.",
+      );
+    }
+    await notify(`ViaIssue applied this request through PR #${pr.number}.`);
+    await close();
+    return "applied";
+  };
+  if (proposal && method) return finish(proposal, method);
   const branchRef = await api
     .call<{ object: { sha: string } }>(
       "GET /repos/{owner}/{repo}/git/ref/{ref}",
@@ -433,138 +477,153 @@ export async function runIssue(context: Context, trigger: Trigger) {
       }
       throw error;
     });
+  if (method) return finish(pr, method);
   await notify(
     `ViaIssue proposed this request in PR #${pr.number}. The issue remains open until the change reaches the default branch.`,
   );
   return "proposed";
 }
 
-interface Event {
-  action?: string;
-  issue?: { number?: number; pull_request?: unknown };
-  comment?: { id: number; body: string };
-  inputs?: { issue?: string | number };
-  pull_request?: {
-    merged?: boolean;
-    base: { sha: string; ref: string };
-    head: { ref: string; repo?: { full_name: string } };
-  };
-  repository?: { default_branch: string };
-}
-
-async function githubEvent(): Promise<Event> {
-  const file = process.env.GITHUB_EVENT_PATH;
-  if (!file) throw new Error("GITHUB_EVENT_PATH is required");
-  return JSON.parse(await readFile(file, "utf8")) as Event;
-}
-
-export async function verifyMerge(root: string) {
-  const event = await githubEvent();
-  const pr = event.pull_request;
-  const number = pr?.head.ref.match(/^viaissue\/issue-(\d+)$/)?.[1];
-  if (
-    !pr ||
-    !number ||
-    !sha.test(pr.base.sha) ||
-    pr.head.repo?.full_name !== process.env.GITHUB_REPOSITORY
-  ) {
-    throw new Error("Expected a ViaIssue proposal from the same repository");
-  }
-  const receipt = JSON.parse(
-    await read(root, receiptFile(issueNumber(number))),
-  ) as Receipt;
-  if (receipt.base !== pr.base.sha || receipt.issue !== issueNumber(number)) {
-    throw new Error(
-      "Proposal is stale. Create a new ViaIssue request against the current default branch.",
-    );
-  }
-  if (pr.base.ref !== event.repository?.default_branch)
-    throw new Error("Proposal must target the default branch");
-  const settings = await config(root);
-  const entry = Object.entries(settings.collections).find(
-    ([, item]) => item.file === receipt.file,
+async function remoteFile(api: GitHubApi, path: string, ref: string) {
+  type Blob = { content?: string; encoding?: string };
+  let response = await api.call<Blob & { sha?: string; type?: string }>(
+    "GET /repos/{owner}/{repo}/contents/{path}",
+    { path, ref },
   );
-  const changed = git(
-    root,
-    "diff",
-    "--name-only",
-    "-z",
-    pr.base.sha,
-    "HEAD",
-  ).split("\0");
-  const expected = [receipt.file, receiptFile(receipt.issue)].sort();
-  if (
-    JSON.stringify(changed.filter(Boolean).sort()) !== JSON.stringify(expected)
-  ) {
-    throw new Error(
-      "Proposal must change exactly its registered data file and receipt",
+  if (response.type && response.type !== "file")
+    throw new Error("Expected a regular GitHub file");
+  if (response.encoding === "none" && response.sha) {
+    response = await api.call<Blob>(
+      "GET /repos/{owner}/{repo}/git/blobs/{file_sha}",
+      { file_sha: response.sha },
     );
   }
-  if (
-    !entry ||
-    (await digest(await read(root, receipt.file))) !== receipt.dataHash
-  ) {
-    throw new Error("Proposal data does not match its receipt");
-  }
-  const source = await collection(root, settings, entry[0]);
-  schemaValidator(source.schema)(source.data);
+  if (response.encoding !== "base64" || response.content === undefined)
+    throw new Error("Could not read committed GitHub file");
+  return Buffer.from(response.content, "base64").toString("utf8");
 }
 
-export async function githubRun(root: string, explicitIssue?: number) {
-  const event = explicitIssue ? undefined : await githubEvent();
-  const eventName = explicitIssue
-    ? "workflow_dispatch"
-    : process.env.GITHUB_EVENT_NAME;
-  let trigger: Trigger;
-  if (eventName === "workflow_dispatch") {
-    trigger = {
-      issue: issueNumber(explicitIssue ?? event?.inputs?.issue),
-      reconcile: true,
-    };
-  } else if (
-    eventName === "issues" &&
-    ["opened", "edited", "reopened"].includes(event?.action ?? "")
+async function finishProposal(
+  { api, head }: Context,
+  pr: Pull,
+  expected: { path: string; contents: string }[],
+  method: "merge" | "squash" | "rebase",
+  notify: (text: string) => Promise<unknown>,
+) {
+  const candidate = await api.call<{
+    parents: { sha: string }[];
+    files?: { filename: string; status: string }[];
+  }>("GET /repos/{owner}/{repo}/commits/{ref}", { ref: pr.head.sha });
+  if (
+    candidate.parents.length !== 1 ||
+    candidate.parents[0].sha !== head ||
+    candidate.files?.length !== expected.length ||
+    expected.some(
+      (file) =>
+        !candidate.files?.some(
+          (item) =>
+            item.filename === file.path &&
+            item.status ===
+              (file.path.startsWith(".github/") ? "added" : "modified"),
+        ),
+    )
   ) {
-    trigger = { issue: issueNumber(event?.issue?.number) };
-  } else if (
-    eventName === "issue_comment" &&
-    event?.action === "created" &&
-    !event.issue?.pull_request &&
-    approvalPattern.test(event.comment?.body.trim() ?? "")
-  ) {
-    trigger = {
-      issue: issueNumber(event.issue?.number),
-      approvalId: issueNumber(event.comment?.id),
-    };
-  } else if (
-    eventName === "pull_request_target" &&
-    event?.action === "closed" &&
-    event.pull_request?.merged &&
-    event.pull_request.head.repo?.full_name === process.env.GITHUB_REPOSITORY &&
-    event.pull_request.base.ref === event.repository?.default_branch
-  ) {
-    const match = event.pull_request.head.ref.match(/^viaissue\/issue-(\d+)$/);
-    if (!match) return "ignored";
-    trigger = { issue: issueNumber(match[1]) };
-    try {
-      await read(root, receiptFile(trigger.issue));
-    } catch (error) {
-      if (
-        status(error) === 404 ||
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      )
-        return "ignored";
-      throw error;
-    }
-  } else return "ignored";
-  try {
-    return await runIssue(githubContext(root), trigger);
-  } catch (error) {
-    if (typeof status(error) === "number") {
+    throw new Error(
+      "The PR no longer matches the reviewed proposal. Submit a fresh issue.",
+    );
+  }
+  for (const file of expected) {
+    const contents = await remoteFile(api, file.path, pr.head.sha);
+    if (contents !== file.contents)
+      throw new Error("The PR contents differ from the reviewed proposal.");
+  }
+  if (pr.auto_merge) {
+    if (pr.auto_merge.merge_method.toLowerCase() !== method) {
       throw new Error(
-        `GitHub API request failed (HTTP ${status(error)}). Check token permissions and branch rules, then reconcile the issue.`,
+        "Existing GitHub auto-merge method differs from ViaIssue configuration.",
       );
     }
-    throw error;
+    return "proposed";
   }
+  type Reply = {
+    data?: { enablePullRequestAutoMerge?: { pullRequest?: { id: string } } };
+    errors?: unknown[];
+  };
+  const reply = await api.call<Reply>("POST /graphql", {
+    query: `mutation ($input: EnablePullRequestAutoMergeInput!) {
+      enablePullRequestAutoMerge(input: $input) { pullRequest { id } }
+    }`,
+    variables: {
+      input: {
+        pullRequestId: pr.node_id,
+        expectedHeadOid: pr.head.sha,
+        mergeMethod: method.toUpperCase(),
+      },
+    },
+  });
+  if (
+    !reply.errors?.length &&
+    reply.data?.enablePullRequestAutoMerge?.pullRequest?.id
+  ) {
+    await notify(
+      `ViaIssue proposed PR #${pr.number} and enabled GitHub auto-merge. The issue stays open until the receipt reaches the default branch.`,
+    );
+    return "proposed";
+  }
+  // GitHub can reject enabling auto-merge on a PR already ready to merge.
+  // Ask GitHub to merge with the same immutable head and enforced branch rules.
+  type MergeState = {
+    data?: {
+      node?: {
+        mergeStateStatus: string;
+        headRefOid: string;
+        baseRefOid: string;
+        autoMergeRequest?: unknown;
+      };
+    };
+  };
+  const state = await api.call<MergeState>("POST /graphql", {
+    query: `query ($id: ID!) {
+      node(id: $id) {
+        ... on PullRequest { mergeStateStatus headRefOid baseRefOid autoMergeRequest { enabledAt } }
+      }
+    }`,
+    variables: { id: pr.node_id },
+  });
+  const candidateState = state.data?.node;
+  if (
+    candidateState?.headRefOid !== pr.head.sha ||
+    candidateState.baseRefOid !== head
+  ) {
+    throw new Error(
+      "The PR base or head changed before auto-merge. Reconcile the issue.",
+    );
+  }
+  if (candidateState.autoMergeRequest) return "proposed";
+  if (candidateState.mergeStateStatus !== "CLEAN") {
+    throw new Error(
+      "GitHub could not enable auto-merge. Check PR requirements and token access, then reconcile.",
+    );
+  }
+  const current = await setupGitHub({ api, head });
+  await checkPersistence(api, current, "pull-request", method);
+  const merged = await api
+    .call<{ merged: boolean }>(
+      "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge",
+      {
+        pull_number: pr.number,
+        sha: pr.head.sha,
+        merge_method: method,
+      },
+    )
+    .catch((error: unknown) => {
+      if ([403, 405, 409, 422].includes(status(error) ?? 0))
+        return { merged: false };
+      throw error;
+    });
+  if (!merged.merged)
+    throw new Error(
+      "GitHub could not enable auto-merge or merge the proposal. Check PR requirements and token access, then reconcile.",
+    );
+  return "merged";
 }

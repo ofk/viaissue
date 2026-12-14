@@ -35,13 +35,13 @@ body:
     id: field-0
     attributes:
       label: Field 1 - Section heading
-      description: Enter a value.
+      description: Enter a value. Min. length 1.
     validations:
       required: true
   - type: textarea
     id: field-1
     attributes:
       label: Field 2 - Section body
-      description: Markdown source for the section. Enter a value.
+      description: Enter a value. Markdown source for the section.
     validations:
       required: true

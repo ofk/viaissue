@@ -74,6 +74,7 @@ export async function defineForm(
     throw new Error("Form operation is disabled");
   const parts = pointerParts(config.target);
   const id = config.id ?? "id";
+  const generatedId = operation === "add" && config.idStrategy === "uuid";
   pointerParts(pointer([id]));
   let target = schemaNode(schema, schema);
   let parents = 0;
@@ -148,12 +149,20 @@ export async function defineForm(
       (!widget &&
         (operation === "update" || (!options && field.type !== "string")));
     const description = [
-      typeof field.description === "string" ? field.description : "",
       json
         ? operation === "update"
           ? "Enter JSON. Blank leaves the field unchanged."
           : "Enter a JSON value."
         : "Enter a value.",
+      typeof field.minLength === "number"
+        ? `Min. length ${field.minLength}.`
+        : "",
+      typeof field.maxLength === "number"
+        ? `Max. length ${field.maxLength}.`
+        : "",
+      typeof field.minimum === "number" ? `Minimum ${field.minimum}.` : "",
+      typeof field.maximum === "number" ? `Maximum ${field.maximum}.` : "",
+      typeof field.description === "string" ? field.description : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -224,14 +233,18 @@ export async function defineForm(
     ...parentLabels.map((label, index) =>
       element(`parent-${index}`, label, "Stable parent record ID.", true),
     ),
-    element(
-      "record",
-      "Record ID",
-      operation === "add"
-        ? "Choose a new stable ID."
-        : "Enter the existing stable ID.",
-      true,
-    ),
+    ...(generatedId
+      ? []
+      : [
+          element(
+            "record",
+            "Record ID",
+            operation === "add"
+              ? "Choose a new stable ID."
+              : "Enter the existing stable ID.",
+            true,
+          ),
+        ]),
     ...(operation === "delete" ? [] : fields.map((field) => field.control)),
   ];
   return {
@@ -245,6 +258,7 @@ export async function defineForm(
     config,
     body,
     defaults,
+    generatedId,
   };
 }
 
@@ -273,11 +287,11 @@ export function answers(text: string): Map<string, string> {
   return result;
 }
 
-export function formRequest(
+export async function formRequest(
   form: Awaited<ReturnType<typeof defineForm>>,
   input: Map<string, string>,
   data: Json,
-): Request {
+): Promise<Request> {
   const expected = form.body.map((control) => String(control.attributes.label));
   if (
     input.size !== expected.length ||
@@ -311,7 +325,16 @@ export function formRequest(
       path.push(part);
     }
   }
-  const id = input.get("Record ID");
+  let id = input.get("Record ID");
+  if (form.generatedId) {
+    // UUIDv8 with SHA-256-derived bits. Planning and retrying the same answers
+    // against the same revision must keep the ID identical.
+    const hash = await digest(
+      JSON.stringify([form.tag, expected.map((label) => input.get(label))]),
+    );
+    const variant = (8 | (Number.parseInt(hash[16], 16) & 3)).toString(16);
+    id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  }
   const { array, index } = locate(current, id);
   const operations: Request["patch"] = [];
   if (form.operation === "add") {

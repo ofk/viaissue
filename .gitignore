@@ -2,3 +2,5 @@ node_modules/
 dist/
 .viaissue-lock/
 viaissue-*.tgz
+.github/viaissue/generation-pending.json
+.viaissue-apply.json

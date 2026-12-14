@@ -1,22 +1,28 @@
 #!/usr/bin/env node
 import { readFile, realpath, stat } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { Command } from "commander";
-import { diff, jsonText, plan, revision, schemaValidator } from "./core.js";
+import { createInterface } from "node:readline/promises";
+import { Command, Option } from "commander";
+import {
+  diff,
+  jsonText,
+  requestMarkdown,
+  revision,
+  schemaValidator,
+} from "./core.js";
 import type { Plan } from "./core.js";
 import { generated } from "./generate.js";
-import {
-  githubContext,
-  githubRun,
-  setupGitHub,
-  verifyMerge,
-} from "./github.js";
+import { githubContext, issueNumber, setupGitHub } from "./github.js";
+import { githubReconcileAll, githubRun, verifyMerge } from "./github-events.js";
+import { checkPersistence } from "./github-rules.js";
 import { resolveInput } from "./input.js";
 import {
   apply,
   collection,
   config,
   parseJson,
+  planProject,
+  recoverApply,
   scaffoldConfig,
   scaffoldData,
 } from "./project.js";
@@ -62,14 +68,29 @@ async function input(file: string) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function show(result: Plan, json: boolean) {
-  if (json) process.stdout.write(jsonText(result));
-  else {
-    console.log(
-      `${result.collection}: ${result.changed ? result.patch.length + " operation(s)" : "no changes"}`,
-    );
-    for (const operation of result.patch)
-      console.log(`  ${operation.op} ${JSON.stringify(operation.path || "/")}`);
+function showBatch(
+  output: Plan | { version: 1; changes: Plan[] },
+  json: boolean,
+) {
+  if (json) process.stdout.write(jsonText(output));
+  else
+    for (const item of "changes" in output ? output.changes : [output])
+      show(item);
+}
+
+function show(result: Plan) {
+  console.log(
+    `${result.collection}: ${result.changed ? result.patch.length + " operation(s)" : "no changes"}`,
+  );
+  for (const operation of result.patch) {
+    const target = JSON.stringify(operation.path);
+    const detail =
+      "from" in operation
+        ? ` from ${JSON.stringify(operation.from)}`
+        : "value" in operation
+          ? ` = ${JSON.stringify(operation.value)}`
+          : "";
+    console.log(`  ${operation.op} ${target}${detail}`);
   }
 }
 
@@ -93,13 +114,65 @@ async function generation(check: boolean, formsOnly = false) {
   );
 }
 
+const modes = ["trusted", "open", "manual"];
+const strategies = ["commit", "pull-request"];
 cli
   .command("init")
   .description("Create configuration and GitHub files")
-  .action(async () => {
+  .addOption(new Option("--policy <mode>", "Approval policy").choices(modes))
+  .addOption(
+    new Option("--strategy <strategy>", "Persistence strategy").choices(
+      strategies,
+    ),
+  )
+  .option(
+    "--interactive",
+    "Prompt for missing approval and persistence choices",
+  )
+  .action(async (options) => {
     const project = await root();
-    await scaffoldConfig(project).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
+    const existing = await config(project).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      },
+    );
+    if (existing) {
+      if (options.policy || options.strategy)
+        throw new Error(
+          "Configuration already exists. Edit viaissue.yml to change these settings.",
+        );
+      await generated(project, existing, "write");
+      return;
+    }
+    let { policy, strategy } = options;
+    if (options.interactive && (!policy || !strategy)) {
+      if (!process.stdin.isTTY || !process.stdout.isTTY)
+        throw new Error("--interactive requires a terminal");
+      const terminal = createInterface({
+        input: process.stdin,
+        output: process.stdout,
+      });
+      try {
+        policy ??=
+          (
+            await terminal.question(
+              "Approval policy [trusted/open/manual] (trusted) ",
+            )
+          ).trim() || "trusted";
+        strategy ??=
+          (
+            await terminal.question(
+              "Persistence [commit/pull-request] (commit) ",
+            )
+          ).trim() || "commit";
+      } finally {
+        terminal.close();
+      }
+    }
+    await scaffoldConfig(project, {
+      policy: policy ? { mode: policy } : undefined,
+      persistence: strategy ? { strategy } : undefined,
     });
     await generation(false);
   });
@@ -143,16 +216,20 @@ cli
   .command("diff <collection> <after>")
   .description("Generate a request from the current and desired data")
   .option("--markdown", "Wrap the request for GitHub Issues")
+  .option("--before <file>", "Use this JSON snapshot as the base revision")
   .action(async (name, file, options) => {
     const project = await root();
     const source = await collection(project, await config(project), name);
+    if (options.before === "-" && file === "-")
+      throw new Error("Provide at most one input on stdin");
+    const before = options.before
+      ? parseJson(await input(options.before))
+      : source.data;
     const after = parseJson(await input(file));
     schemaValidator(source.schema)(after);
-    const json = jsonText(await diff(name, source.data, after));
+    const request = await diff(name, before, after);
     process.stdout.write(
-      options.markdown
-        ? `<!-- viaissue:request -->\n\n\`\`\`json\n${json}\`\`\`\n`
-        : json,
+      options.markdown ? requestMarkdown(request) : jsonText(request),
     );
   });
 
@@ -164,21 +241,31 @@ cli
     const project = await root();
     const settings = await config(project);
     const request = await resolveInput(project, settings, await input(file));
-    const source = await collection(project, settings, request.collection);
-    show(
-      await plan(source.data, source.schema, request),
+    const results = (await planProject(project, settings, request)).map(
+      ({ result }) => result,
+    );
+    showBatch(
+      "changes" in request ? { version: 1, changes: results } : results[0],
       Boolean(options.json),
     );
   });
 
 cli
-  .command("apply <request>")
+  .command("apply [request]")
   .description("Validate and apply a request to local data")
   .option("--json", "Print the full machine-readable plan")
+  .option("--recover", "Roll back an interrupted local multi-file apply")
   .action(async (file, options) => {
+    if (Boolean(file) === Boolean(options.recover))
+      throw new Error("Provide either a request or --recover");
     const project = await root();
+    if (options.recover) {
+      await recoverApply(project);
+      console.log("ViaIssue rolled back the interrupted apply");
+      return;
+    }
     const body = await input(file);
-    show(
+    showBatch(
       await apply(project, (settings) => resolveInput(project, settings, body)),
       Boolean(options.json),
     );
@@ -192,8 +279,16 @@ github
   .description("Check the checkout and GitHub API access")
   .action(async () => {
     const project = await root();
-    await generated(project, await config(project), "check");
-    const meta = await setupGitHub(githubContext(project));
+    const settings = await config(project);
+    await generated(project, settings, "check");
+    const context = githubContext(project);
+    const meta = await setupGitHub(context);
+    await checkPersistence(
+      context.api,
+      meta,
+      settings.persistence?.strategy ?? "commit",
+      settings.persistence?.autoMerge,
+    );
     console.log(`GitHub default branch: ${meta.default_branch}`);
   });
 github
@@ -203,10 +298,20 @@ github
     console.log(await githubRun(await root()));
   });
 github
-  .command("reconcile <issue>")
-  .description("Retry a specific issue against the latest default branch")
-  .action(async (number) => {
-    console.log(await githubRun(await root(), Number(number)));
+  .command("reconcile [issue]")
+  .description("Retry one issue or recover all open ViaIssue requests")
+  .option("--all", "Recover all open requests")
+  .action(async (number, options) => {
+    if (Boolean(number) === Boolean(options.all))
+      throw new Error("Provide either an issue number or --all");
+    const project = await root();
+    if (!options.all) {
+      console.log(await githubRun(project, issueNumber(number)));
+      return;
+    }
+    const results = await githubReconcileAll(project);
+    process.stdout.write(jsonText(results));
+    if (results.some((item) => item.result === "failed")) process.exitCode = 1;
   });
 github
   .command("verify-merge", { hidden: true })

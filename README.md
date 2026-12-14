@@ -19,6 +19,8 @@ npx viaissue generate
 npx viaissue validate
 ```
 
+Use `viaissue init --interactive` to choose settings in a terminal, or pass `--policy` and `--strategy` in scripts. The default is `trusted` with direct commits.
+
 After publication, the install command is `npm install -D viaissue`. For GitHub Actions before publication, make the locked package artifact accessible when the runner executes `npm ci`. A local absolute tarball path works for local evaluation only.
 
 To register existing JSON and a schema, run `npx viaissue scaffold data books --file data/books.json --schema schemas/books.schema.json`. Scaffolded data, schemas and configuration belong to you. Commit the config, data, schema, generated files and npm lockfile to your repository to enable Actions.
@@ -31,7 +33,7 @@ npx viaissue plan issue.md --json
 npx viaissue apply issue.md
 ```
 
-Paste the Markdown into a GitHub Issue for remote processing. `plan --json` includes the before and after data, the patch and its source revision. Only `apply` writes local collection data. Use `-` to read a request from stdin. Use `--root <directory>` when working with a project outside the current Git root.
+Paste the Markdown into a GitHub Issue for remote processing. `plan --json` includes the before and after data, the patch and its source revision. Use a batch request to validate and apply changes across multiple collections together. Only `apply` writes local collection data. Use `-` to read a request from stdin. Use `--root <directory>` when working with a project outside the current Git root.
 
 After changing a schema or form definition, run `npx viaissue generate` and `npx viaissue validate`. Use `npx viaissue generate --check` in CI to detect stale output.
 
@@ -49,7 +51,7 @@ const request = await diff("books", currentBooks, updatedBooks);
 const { after } = await plan(currentBooks, booksSchema, request);
 ```
 
-`viaissue` also exports `revision`, `parseRequest`, and `normalizeRequest`. `viaissue/forms` exports `defineForm`, `answers`, and `formRequest` for custom input adapters. The pure core and form modules use Web Crypto and have no filesystem dependencies. Browser use requires a bundler and a build configuration that permits Ajv's generated validators.
+`viaissue` also exports `revision`, `parseChange`, `planBatch`, `requestMarkdown`, and `requestIssueUrl`. For short inputs, use `requestIssueUrl` to prefill a GitHub issue. Copy longer requests with `requestMarkdown`. `viaissue/forms` exports `defineForm`, `answers`, and the asynchronous `formRequest` for custom input adapters. The pure core and form modules use Web Crypto and have no filesystem dependencies. Browser use requires a bundler and a build configuration that permits Ajv's generated validators.
 
 ## Development
 

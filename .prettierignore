@@ -2,3 +2,5 @@ node_modules/
 dist/
 examples/books/.github/
 viaissue-*.tgz
+.github/viaissue/generation-pending.json
+.viaissue-apply.json

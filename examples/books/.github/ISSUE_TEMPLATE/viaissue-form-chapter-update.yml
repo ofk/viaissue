@@ -28,6 +28,7 @@ body:
     id: field-0
     attributes:
       label: Field 1 - title
-      description: Enter JSON. Blank leaves the field unchanged.
+      description: Enter JSON. Blank leaves the field unchanged. Min. length 1. Max.
+        length 120.
     validations:
       required: false

@@ -15,7 +15,11 @@ import type { Config } from "./project.js";
 
 const templates = ".github/ISSUE_TEMPLATE";
 const workflows = ".github/workflows";
+// Commits of the official v6 tags at generation-tool release.
+const checkout = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803";
+const setupNode = "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38";
 const manifestPath = ".github/viaissue/generated.json";
+const journalPath = ".github/viaissue/generation-pending.json";
 const validPath =
   /^\.github\/(?:ISSUE_TEMPLATE\/viaissue-[a-z0-9-]+\.(?:yml|md)|workflows\/viaissue(?:-verify)?\.yml)$/;
 
@@ -27,12 +31,16 @@ function workflow(settings: Config) {
       issues: { types: ["opened", "edited", "reopened"] },
       issue_comment: { types: ["created"] },
       ...(pr ? { pull_request_target: { types: ["closed"] } } : {}),
+      ...(settings.persistence?.autoMerge
+        ? { schedule: [{ cron: "23,53 * * * *" }] }
+        : {}),
       workflow_dispatch: {
         inputs: {
           issue: {
-            description: "ViaIssue issue number to reconcile",
-            required: true,
-            type: "number",
+            description:
+              "Issue number (leave empty to reconcile all open requests)",
+            required: false,
+            type: "string",
           },
         },
       },
@@ -48,7 +56,7 @@ function workflow(settings: Config) {
         "runs-on": "ubuntu-latest",
         concurrency: {
           group:
-            "viaissue-${{ github.event.inputs.issue || github.event.issue.number || github.event.pull_request.head.ref }}",
+            "viaissue-${{ github.event.inputs.issue || github.event.issue.number || github.event.pull_request.head.ref || 'reconcile-all' }}",
           "cancel-in-progress": false,
         },
         permissions: {
@@ -58,14 +66,14 @@ function workflow(settings: Config) {
         },
         steps: [
           {
-            uses: "actions/checkout@v6",
+            uses: checkout,
             with: {
-              ref: "${{ github.event.repository.default_branch }}",
+              ref: "${{ github.event.repository.default_branch || github.ref_name }}",
               "persist-credentials": false,
             },
           },
           {
-            uses: "actions/setup-node@v6",
+            uses: setupNode,
             with: { "node-version": "24", "package-manager-cache": false },
           },
           { run: "npm ci --ignore-scripts" },
@@ -86,25 +94,71 @@ function verifyWorkflow() {
     permissions: { contents: "read" },
     jobs: {
       "viaissue-verify": {
+        name: "viaissue-verify",
+        if: "startsWith(github.head_ref, 'viaissue/issue-')",
         "runs-on": "ubuntu-latest",
         steps: [
           {
-            uses: "actions/checkout@v6",
-            with: { "persist-credentials": false, "fetch-depth": 2 },
+            if: "github.event.pull_request.head.repo.full_name != github.repository",
+            run: "printf '%s\n' 'ViaIssue proposals must come from this repository.' >&2\nexit 1",
           },
           {
-            uses: "actions/setup-node@v6",
+            uses: checkout,
+            with: {
+              ref: "${{ github.event.pull_request.base.sha }}",
+              path: "viaissue-base",
+              "persist-credentials": false,
+            },
+          },
+          {
+            uses: checkout,
+            with: {
+              path: "viaissue-candidate",
+              "persist-credentials": false,
+              "fetch-depth": 2,
+            },
+          },
+          {
+            uses: setupNode,
             with: { "node-version": "24", "package-manager-cache": false },
           },
-          { run: "npm ci --ignore-scripts" },
           {
-            if: "startsWith(github.head_ref, 'viaissue/issue-')",
-            run: "./node_modules/.bin/viaissue github verify-merge",
+            run: "npm ci --ignore-scripts",
+            "working-directory": "viaissue-base",
+          },
+          {
+            run: "./viaissue-base/node_modules/.bin/viaissue --root viaissue-candidate github verify-merge",
           },
         ],
       },
     },
   };
+}
+
+async function optionalRead(root: string, path: string) {
+  return read(root, path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+}
+
+function parseManifest(
+  value: ReturnType<typeof parseJson>,
+): Record<string, string> {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.entries(value).some(
+      ([path, hash]) =>
+        !validPath.test(path) ||
+        typeof hash !== "string" ||
+        !/^[a-f0-9]{64}$/.test(hash),
+    )
+  ) {
+    throw new Error("Invalid ViaIssue generation manifest or journal");
+  }
+  return value as Record<string, string>;
 }
 
 export async function generated(
@@ -115,26 +169,31 @@ export async function generated(
 ) {
   const run = async () => {
     const files = new Map<string, string>();
-    const source = await read(root, manifestPath).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      },
+    const source = await optionalRead(root, manifestPath);
+    const previous = parseManifest(
+      source === undefined ? {} : parseJson(source),
     );
-    const previous = source === undefined ? {} : parseJson(source);
-    if (
-      !previous ||
-      typeof previous !== "object" ||
-      Array.isArray(previous) ||
-      Object.entries(previous).some(
-        ([path, hash]) =>
-          !validPath.test(path) ||
-          typeof hash !== "string" ||
-          !/^[a-f0-9]{64}$/.test(hash),
-      )
-    ) {
-      throw new Error("Invalid ViaIssue generation manifest");
+    const pending = await optionalRead(root, journalPath);
+    if (pending !== undefined && (mode === "check" || formsOnly)) {
+      throw new Error(
+        "ViaIssue generation was interrupted. Run viaissue generate to resume.",
+      );
     }
+    const journalState =
+      pending === undefined
+        ? { observed: {}, intended: {} }
+        : parseJson(pending);
+    if (
+      !journalState ||
+      typeof journalState !== "object" ||
+      Array.isArray(journalState) ||
+      !Object.hasOwn(journalState, "observed") ||
+      !Object.hasOwn(journalState, "intended")
+    ) {
+      throw new Error("Invalid ViaIssue generation journal");
+    }
+    const observed = parseManifest(journalState.observed);
+    const intended = parseManifest(journalState.intended);
     if (!formsOnly) {
       files.set(
         `${workflows}/viaissue.yml`,
@@ -185,31 +244,36 @@ Paste the request from \`viaissue diff\` in the JSON block.
       }
     }
     const hashes: Record<string, string> = {};
+    const existing: Record<string, string> = {};
     const changes: { path: string; actual?: string; desired?: string }[] = [];
     for (const path of [
-      ...new Set([...Object.keys(previous), ...files.keys()]),
+      ...new Set([
+        ...Object.keys(previous),
+        ...Object.keys(observed),
+        ...Object.keys(intended),
+        ...files.keys(),
+      ]),
     ].sort()) {
       if (formsOnly && path.startsWith(workflows)) {
         if (Object.hasOwn(previous, path))
           hashes[path] = String(previous[path]);
         continue;
       }
-      const actual = await read(root, path).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        },
-      );
+      const actual = await optionalRead(root, path);
       const desired = files.get(path);
       if (desired !== undefined) hashes[path] = await digest(desired);
-      if (
-        actual !== undefined &&
-        (!Object.hasOwn(previous, path) ||
-          (await digest(actual)) !== previous[path])
-      ) {
-        throw new Error(
-          `Generated file is unowned or manually modified: ${path}`,
-        );
+      if (actual !== undefined) {
+        const hash = await digest(actual);
+        if (
+          hash !== previous[path] &&
+          hash !== observed[path] &&
+          hash !== intended[path]
+        ) {
+          throw new Error(
+            `Generated file is unowned or manually modified: ${path}`,
+          );
+        }
+        existing[path] = hash;
       }
       if (actual !== desired) changes.push({ path, actual, desired });
     }
@@ -221,7 +285,14 @@ Paste the request from \`viaissue diff\` in the JSON block.
         );
       return;
     }
-    // Update the ownership manifest after writing the generated files.
+    if (changes.length === 0 && manifest === source && pending === undefined)
+      return;
+    // Remember the exact bytes of files that can be written before the ownership manifest.
+    // Preserve an earlier journal entry only while its bytes are still on disk.
+    const journal = jsonText({ observed: existing, intended: hashes });
+    if (pending === undefined) await create(root, journalPath, journal);
+    else if (pending !== journal)
+      await replace(root, journalPath, journal, pending);
     for (const { path, actual, desired } of changes) {
       if (desired === undefined && actual !== undefined) {
         if ((await read(root, path)) !== actual)
@@ -235,6 +306,7 @@ Paste the request from \`viaissue diff\` in the JSON block.
     if (source === undefined) await create(root, manifestPath, manifest);
     else if (manifest !== source)
       await replace(root, manifestPath, manifest, source);
+    await rm(await safePath(root, journalPath));
   };
   if (mode === "check") await run();
   else await withLock(root, run);

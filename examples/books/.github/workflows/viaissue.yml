@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: ViaIssue issue number to reconcile
-        required: true
-        type: number
+        description: Issue number (leave empty to reconcile all open requests)
+        required: false
+        type: string
 permissions: {}
 jobs:
   viaissue:
@@ -29,17 +29,17 @@ jobs:
     runs-on: ubuntu-latest
     concurrency:
       group: viaissue-${{ github.event.inputs.issue || github.event.issue.number ||
-        github.event.pull_request.head.ref }}
+        github.event.pull_request.head.ref || 'reconcile-all' }}
       cancel-in-progress: false
     permissions:
       contents: write
       issues: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "24"
           package-manager-cache: false

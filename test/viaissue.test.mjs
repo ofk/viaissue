@@ -13,9 +13,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { diff, digest, jsonText, plan, revision } from "../dist/core.js";
+import {
+  diff,
+  digest,
+  jsonText,
+  parseChange,
+  plan,
+  requestIssueUrl,
+  revision,
+} from "../dist/core.js";
 import { answers, defineForm, formRequest } from "../dist/forms.js";
-import { runIssue, verifyMerge } from "../dist/github.js";
+import { githubContext, runIssue } from "../dist/github.js";
+import { reconcileOpen, verifyMerge } from "../dist/github-events.js";
 import { safePath } from "../dist/project.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -119,7 +128,7 @@ test("nested form resolves stable IDs and preserves omitted fields", async () =>
   const result = await plan(
     nested,
     nestedSchema,
-    formRequest(form, parsed, nested),
+    await formRequest(form, parsed, nested),
   );
   assert.deepEqual(result.after.chapters[0].sections[0], {
     id: "a",
@@ -130,7 +139,7 @@ test("nested form resolves stable IDs and preserves omitted fields", async () =>
   newer.properties.chapters.items.properties.sections.items.properties.title.title =
     "New title";
   const changed = await defineForm("section", config, newer, "update");
-  assert.throws(() => formRequest(changed, parsed, nested), /outdated/);
+  await assert.rejects(formRequest(changed, parsed, nested), /outdated/);
   await assert.rejects(
     defineForm(
       "section",
@@ -233,7 +242,50 @@ function fakeGitHub(root, head, issue) {
             permission: params.username === "writer" ? "write" : "read",
           };
         if (route === "GET /repos/{owner}/{repo}")
-          return { default_branch: "main", private: true };
+          return {
+            default_branch: "main",
+            private: true,
+            allow_auto_merge: true,
+            allow_squash_merge: true,
+          };
+        if (route.endsWith("/rules/branches/{branch}")) {
+          return (
+            state.rules ?? [
+              {
+                type: "required_status_checks",
+                parameters: {
+                  strict_required_status_checks_policy: true,
+                  required_status_checks: [{ context: "viaissue-verify" }],
+                },
+              },
+            ]
+          );
+        }
+        if (route.endsWith("/branches/{branch}/protection")) {
+          throw Object.assign(new Error("forbidden"), { status: 403 });
+        }
+        if (route.endsWith("/commits/{ref}")) {
+          return {
+            parents: [{ sha: state.candidateBase ?? head }],
+            files: state.files.map((file) => ({
+              filename: file.path,
+              status: file.path.startsWith(".github/") ? "added" : "modified",
+            })),
+          };
+        }
+        if (route === "GET /repos/{owner}/{repo}/issues") {
+          return [
+            { ...issue, number: 1 },
+            { ...issue, number: 2 },
+            { ...issue, number: 3, pull_request: {} },
+            { ...issue, number: 4, body: "unrelated" },
+          ];
+        }
+        if (
+          route.endsWith("/issues/{issue_number}/comments") &&
+          route.startsWith("GET")
+        )
+          return [];
         if (route.endsWith("/git/ref/{ref}")) {
           if (params.ref === "heads/main") return { object: { sha: head } };
           if (!state.branch)
@@ -253,10 +305,25 @@ function fakeGitHub(root, head, issue) {
           return {};
         }
         if (route === "POST /graphql") {
+          if (params.query.includes("enablePullRequestAutoMerge")) {
+            assert.deepEqual(params.variables.input, {
+              expectedHeadOid: state.branch,
+              pullRequestId: "node-11",
+              mergeMethod: "SQUASH",
+            });
+            state.enabled = (state.enabled ?? 0) + 1;
+            state.pr.auto_merge = { merge_method: "squash" };
+            return {
+              data: {
+                enablePullRequestAutoMerge: { pullRequest: { id: "node-11" } },
+              },
+            };
+          }
           assert.equal(params.variables.input.expectedHeadOid, head);
           if (state.conflict) return { errors: ["stale"] };
           const input = params.variables.input;
           state.commits++;
+          state.additions = input.fileChanges.additions;
           if (input.branch.branchName !== "main") {
             state.branch = "b".repeat(40);
             state.files = input.fileChanges.additions;
@@ -298,7 +365,12 @@ function fakeGitHub(root, head, issue) {
           return state.pr ? [state.pr] : [];
         if (route === "POST /repos/{owner}/{repo}/pulls") {
           state.posts++;
-          state.pr = { number: 11 };
+          state.pr = {
+            number: 11,
+            node_id: "node-11",
+            state: "open",
+            head: { sha: state.branch },
+          };
           return state.pr;
         }
         throw new Error(`Unexpected route ${route}`);
@@ -479,6 +551,7 @@ test("PR merge validation rejects stale bases and additional changed files", asy
   const base = git("rev-parse", "HEAD");
   const file = "data/books.json";
   const after = jsonText(data);
+  git("checkout", "-b", "proposal");
   await writeFile(join(root, file), after);
   await mkdir(join(root, ".github", "viaissue", "receipts"));
   await writeFile(
@@ -492,12 +565,19 @@ test("PR merge validation rejects stale bases and additional changed files", asy
   );
   git("add", ".");
   git("commit", "-m", "proposal");
+  const proposal = git("rev-parse", "HEAD");
+  git("checkout", "--detach", base);
+  git("merge", "--no-ff", "--no-edit", proposal);
   const eventPath = join(root, "event.json");
   const event = {
     repository: { default_branch: "main" },
     pull_request: {
       base: { ref: "main", sha: base },
-      head: { ref: "viaissue/issue-1", repo: { full_name: "ofk/example" } },
+      head: {
+        ref: "viaissue/issue-1",
+        sha: proposal,
+        repo: { full_name: "ofk/example" },
+      },
     },
   };
   const saved = {
@@ -514,11 +594,324 @@ test("PR merge validation rejects stale bases and additional changed files", asy
   process.env.GITHUB_REPOSITORY = "ofk/example";
   await writeFile(eventPath, jsonText(event));
   await verifyMerge(root);
+  git("checkout", "proposal");
   await writeFile(join(root, "unrelated"), "unexpected");
   git("add", "unrelated");
   git("commit", "-m", "additional file");
+  event.pull_request.head.sha = git("rev-parse", "HEAD");
+  git("checkout", "--detach", base);
+  git("merge", "--no-ff", "--no-edit", event.pull_request.head.sha);
+  await writeFile(eventPath, jsonText(event));
   await assert.rejects(verifyMerge(root), /exactly/);
   event.pull_request.base.sha = "a".repeat(40);
   await writeFile(eventPath, jsonText(event));
-  await assert.rejects(verifyMerge(root), /stale/);
+  await assert.rejects(verifyMerge(root), /candidate differs|stale/);
+});
+
+test("auto-merge requires the strict branch check and pins the approved proposal head", async (t) => {
+  const { context, issue, state } = await githubProject(
+    t,
+    "open",
+    "pull-request",
+  );
+  const settings = join(context.root, "viaissue.yml");
+  await writeFile(
+    settings,
+    (await readFile(settings, "utf8")).replace(
+      "strategy: pull-request",
+      "strategy: pull-request\n  autoMerge: squash",
+    ),
+  );
+  state.rules = [];
+  await assert.rejects(
+    runIssue(context, { issue: 1 }),
+    /PR safety could not be verified/,
+  );
+  assert.equal(state.posts, 0);
+  delete state.rules;
+  assert.equal(await runIssue(context, { issue: 1 }), "proposed");
+  assert.equal(state.enabled, 1);
+  assert.equal(issue.state, "open");
+  assert.equal(
+    await runIssue(context, { issue: 1, reconcile: true }),
+    "proposed",
+  );
+  assert.equal(state.enabled, 1);
+  state.candidateBase = "c".repeat(40);
+  await assert.rejects(
+    runIssue(context, { issue: 1, reconcile: true }),
+    /no longer matches/,
+  );
+});
+
+test("bulk recovery skips unrelated issues and keeps ordinary approval checks", async (t) => {
+  const { context, state, messages } = await githubProject(t, "trusted");
+  const results = await reconcileOpen(context, () =>
+    assert.fail("unexpected refresh"),
+  );
+  assert.deepEqual(results, [
+    { issue: 1, result: "awaiting-approval" },
+    { issue: 2, result: "awaiting-approval" },
+  ]);
+  assert.equal(state.commits, 0);
+  assert.equal(messages.length, 0);
+});
+
+test("generation resumes from its journal without taking ownership of another file", async (t) => {
+  const root = await temporary(t);
+  call(root, "init");
+  const managed = ".github/workflows/viaissue.yml";
+  const journal = join(root, ".github/viaissue/generation-pending.json");
+  const expected = await readFile(join(root, managed), "utf8");
+  const interim = "# ViaIssue recovery fixture\n";
+  await writeFile(join(root, managed), interim);
+  await writeFile(
+    journal,
+    jsonText({ observed: {}, intended: { [managed]: await digest(interim) } }),
+  );
+  assert.equal(
+    spawnSync(process.execPath, [cli, "--root", root, "validate"]).status,
+    1,
+  );
+  call(root, "generate");
+  assert.equal(await readFile(join(root, managed), "utf8"), expected);
+  await assert.rejects(readFile(journal), { code: "ENOENT" });
+  call(root, "validate");
+});
+
+test("multi-collection plans validate together and interrupted writes can roll back", async (t) => {
+  const root = await temporary(t);
+  call(root, "init");
+  call(root, "scaffold", "data", "books");
+  call(root, "scaffold", "data", "links");
+  const batch = {
+    version: 1,
+    changes: [
+      await diff("books", [], data),
+      await diff("links", [], [{ title: "Links" }]),
+    ],
+  };
+  const path = join(root, "batch.json");
+  const booksPath = join(root, "data/books.json");
+  const linksPath = join(root, "data/links.json");
+  await writeFile(path, jsonText(batch));
+  assert.equal(
+    JSON.parse(call(root, "plan", path, "--json")).changes.length,
+    2,
+  );
+  assert.equal(await readFile(booksPath, "utf8"), "[]\n");
+  const stale = structuredClone(batch);
+  stale.changes[1].revision = "a".repeat(64);
+  await writeFile(path, jsonText(stale));
+  assert.equal(
+    spawnSync(process.execPath, [cli, "--root", root, "apply", path]).status,
+    1,
+  );
+  assert.equal(await readFile(booksPath, "utf8"), "[]\n");
+  assert.equal(await readFile(linksPath, "utf8"), "[]\n");
+  await writeFile(path, jsonText(batch));
+
+  const first = jsonText(data);
+  const second = jsonText([{ title: "Links" }]);
+  const journal = join(root, ".viaissue-apply.json");
+  await writeFile(
+    journal,
+    jsonText([
+      { path: "data/books.json", before: "[]\n", after: first },
+      { path: "data/links.json", before: "[]\n", after: second },
+    ]),
+  );
+  await writeFile(booksPath, first);
+  assert.equal(
+    spawnSync(process.execPath, [cli, "--root", root, "apply", path]).status,
+    1,
+  );
+  call(root, "apply", "--recover");
+  assert.equal(await readFile(booksPath, "utf8"), "[]\n");
+  assert.equal(await readFile(linksPath, "utf8"), "[]\n");
+  await assert.rejects(readFile(journal), { code: "ENOENT" });
+  call(root, "apply", path);
+  assert.equal(await readFile(booksPath, "utf8"), first);
+  assert.equal(await readFile(linksPath, "utf8"), second);
+});
+
+test("GitHub persists a multi-collection request and receipt in one commit", async (t) => {
+  const { context, state, issue } = await githubProject(t, "open");
+  call(context.root, "scaffold", "data", "links");
+  const batch = {
+    version: 1,
+    changes: [
+      await diff("books", [], data),
+      await diff("links", [], [{ title: "Links" }]),
+    ],
+  };
+  issue.body = `<!-- viaissue:request -->\n\n\`\`\`json\n${jsonText(batch)}\`\`\`\n`;
+  assert.equal(await runIssue(context, { issue: 1 }), "applied");
+  assert.equal(state.commits, 1);
+  assert.deepEqual(
+    state.additions.map((file) => file.path),
+    ["data/books.json", "data/links.json", ".github/viaissue/receipts/1.json"],
+  );
+  const receipt = JSON.parse(
+    Buffer.from(state.additions[2].contents, "base64"),
+  );
+  assert.deepEqual(
+    receipt.files.map((item) => item.file),
+    ["data/books.json", "data/links.json"],
+  );
+});
+
+test("UUID create forms produce a stable schema-valid ID for the same answers", async () => {
+  const config = {
+    collection: "books",
+    target: "",
+    operations: ["add"],
+    fields: ["title"],
+    idStrategy: "uuid",
+  };
+  const modern = structuredClone(schema);
+  modern.$schema = "https://json-schema.org/draft/2020-12/schema";
+  modern.items.properties.id.format = "uuid";
+  const form = await defineForm("books", config, modern, "add");
+  assert.equal(
+    form.body.some((control) => control.id === "record"),
+    false,
+  );
+  const input = new Map([
+    [form.revisionLabel, await revision([])],
+    [form.fields[0].label, "New series"],
+  ]);
+  const first = await formRequest(form, input, []);
+  const second = await formRequest(form, input, []);
+  assert.deepEqual(first, second);
+  const { after } = await plan([], modern, first);
+  assert.match(
+    after[0].id,
+    /^[a-f0-9]{8}-[a-f0-9]{4}-8[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+  );
+});
+
+test("bulk recovery refreshes the checkout after a direct write advances the branch", async (t) => {
+  const first = await githubProject(t, "open");
+  const second = await githubProject(t, "open");
+  second.context.head = "d".repeat(40);
+  const firstApi = first.context.api.call.bind(first.context.api);
+  const secondApi = second.context.api.call.bind(second.context.api);
+  first.context.api.call = (route, params) => {
+    if (
+      route.endsWith("/git/ref/{ref}") &&
+      params.ref === "heads/main" &&
+      first.state.commits
+    ) {
+      return { object: { sha: second.context.head } };
+    }
+    return firstApi(route, params);
+  };
+  second.context.api.call = (route, params) => {
+    if (route.endsWith("/git/ref/{ref}") && params.ref === "heads/main") {
+      return { object: { sha: second.context.head } };
+    }
+    if (route === "POST /graphql") {
+      assert.equal(params.variables.input.expectedHeadOid, second.context.head);
+      second.state.commits++;
+      return {
+        data: {
+          createCommitOnBranch: {
+            commit: { url: "https://example.test/second" },
+          },
+        },
+      };
+    }
+    return secondApi(route, params);
+  };
+  assert.deepEqual(
+    await reconcileOpen(first.context, (head) => {
+      assert.equal(head, second.context.head);
+      return Promise.resolve(second.context);
+    }),
+    [
+      { issue: 1, result: "applied" },
+      { issue: 2, result: "applied" },
+    ],
+  );
+  assert.equal(first.state.commits, 1);
+  assert.equal(second.state.commits, 1);
+});
+
+test("init accepts scripted policies and prefilled issue URLs round-trip requests", async (t) => {
+  const root = await temporary(t);
+  call(root, "init", "--policy", "manual", "--strategy", "pull-request");
+  const config = await readFile(join(root, "viaissue.yml"), "utf8");
+  assert.match(config, /mode: manual/);
+  assert.match(config, /strategy: pull-request/);
+  assert.equal(
+    spawnSync(process.execPath, [
+      cli,
+      "--root",
+      root,
+      "init",
+      "--policy",
+      "open",
+    ]).status,
+    1,
+  );
+  assert.equal(await readFile(join(root, "viaissue.yml"), "utf8"), config);
+  const request = await diff("books", [], data);
+  const url = requestIssueUrl("https://github.example/ofk/books", request);
+  assert.equal(url.pathname, "/ofk/books/issues/new");
+  assert.equal(url.searchParams.get("template"), "viaissue-json.md");
+  assert.deepEqual(parseChange(url.searchParams.get("body")), request);
+});
+
+test("GitHub transport separates Enterprise REST and GraphQL endpoints", async (t) => {
+  const defaults = {
+    GITHUB_REPOSITORY: "ofk/example",
+    GITHUB_TOKEN: "test-token",
+    GITHUB_API_URL: "https://github.example/api/v3",
+    GITHUB_GRAPHQL_URL: "https://github.example/api/graphql",
+  };
+  const saved = Object.fromEntries(
+    Object.keys(defaults).map((key) => [key, process.env[key]]),
+  );
+  const fetch = globalThis.fetch;
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    globalThis.fetch = fetch;
+  });
+  Object.assign(process.env, defaults);
+  const calls = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), method: init.method, body: init.body });
+    return Response.json({ ok: true });
+  };
+  const root = await temporary(t);
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=ViaIssue Test",
+        "-c",
+        "user.email=viaissue@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        ...args,
+      ],
+      { cwd: root, stdio: "ignore" },
+    );
+  git("init", "-b", "main");
+  git("commit", "--allow-empty", "-m", "fixture");
+  const { api } = githubContext(root);
+  await api.call("GET /repos/{owner}/{repo}");
+  await api.call("POST /graphql", { query: "{ viewer { login } }" });
+  assert.equal(calls[0].url, "https://github.example/api/v3/repos/ofk/example");
+  assert.equal(calls[1].url, "https://github.example/api/graphql");
+  assert.deepEqual(JSON.parse(calls[1].body), {
+    query: "{ viewer { login } }",
+  });
 });

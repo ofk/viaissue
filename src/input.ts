@@ -1,4 +1,4 @@
-import { parseRequest } from "./core.js";
+import { parseChange } from "./core.js";
 import { answers, defineForm, formRequest, requestMarker } from "./forms.js";
 import { collection } from "./project.js";
 import type { Config } from "./project.js";
@@ -18,7 +18,7 @@ export async function resolveInput(
   settings: Config,
   text: string,
 ) {
-  if (!/^### Revision viaissue-form-/m.test(text)) return parseRequest(text);
+  if (!/^### Revision viaissue-form-/m.test(text)) return parseChange(text);
   const fields = answers(text);
   for (const [name, form] of Object.entries(settings.forms ?? {})) {
     const { data, schema } = await collection(root, settings, form.collection);

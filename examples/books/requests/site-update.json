@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "changes": [
+    {
+      "version": 1,
+      "collection": "books",
+      "revision": "a9396068dac0df6e4d63ed56367a7d99977fcbfecf78d47d4e50e0f10e992b32",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/0/chapters/0/sections/0/body",
+          "value": "Start with the team handbook and orientation."
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "collection": "resources",
+      "revision": "f012ae34b94fa2b70babb1e86d6ddd0d892fbfeeb2a76086666c19643e7cd27f",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/0/label",
+          "value": "Team orientation"
+        }
+      ]
+    }
+  ]
+}

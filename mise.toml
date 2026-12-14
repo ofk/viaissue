@@ -9,7 +9,7 @@ run = ["npm ci", "git config --local core.hooksPath .githooks"]
 
 [tasks.check]
 description = "Check formatting, lint, types, build and behavior"
-run = ["npm run check", "actionlint examples/books/.github/workflows/viaissue.yml"]
+run = ["npm run check", "sh dev/check-workflows.sh"]
 
 [tasks."check:changed"]
 description = "Run checks when the working tree or index has changes"

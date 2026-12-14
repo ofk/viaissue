@@ -28,6 +28,6 @@ body:
     id: field-0
     attributes:
       label: Field 1 - title
-      description: Enter a value.
+      description: Enter a value. Min. length 1. Max. length 120.
     validations:
       required: true

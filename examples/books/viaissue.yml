@@ -3,6 +3,9 @@ collections:
   books:
     file: data/books.json
     schema: schemas/books.schema.json
+  resources:
+    file: data/resources.json
+    schema: schemas/resources.schema.json
 policy:
   mode: trusted
 persistence:
