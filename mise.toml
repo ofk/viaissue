@@ -1,5 +1,7 @@
 [tools]
 node = "24.22.3"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
 
 [tasks.setup]
 description = "Install locked npm dependencies and enable the Git hook"
@@ -7,7 +9,11 @@ run = ["npm ci", "git config --local core.hooksPath .githooks"]
 
 [tasks.check]
 description = "Check formatting, lint, types, build and behavior"
-run = "npm run check"
+run = ["npm run check", "actionlint examples/books/.github/workflows/viaissue.yml"]
+
+[tasks."check:changed"]
+description = "Run checks when the working tree or index has changes"
+run = 'if test -n "$(git status --porcelain)"; then mise run check; fi'
 
 [tasks.test]
 description = "Build and run local tests"
