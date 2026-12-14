@@ -1,0 +1,31 @@
+[
+  {
+    "id": "handbook",
+    "title": "Engineering handbook",
+    "chapters": [
+      {
+        "id": "intro",
+        "title": "Introduction",
+        "sections": [
+          { "id": "welcome", "title": "Welcome", "body": "Start here." },
+          {
+            "id": "reading",
+            "title": "Reading guide",
+            "body": "Read in order."
+          }
+        ]
+      },
+      {
+        "id": "practice",
+        "title": "Practice",
+        "sections": [
+          {
+            "id": "first",
+            "title": "First exercise",
+            "body": "Try the example."
+          }
+        ]
+      }
+    ]
+  }
+]

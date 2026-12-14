@@ -1,0 +1,13 @@
+{
+  ".github/ISSUE_TEMPLATE/viaissue-form-chapter-add.yml": "85f4738e3a8693d8fdba07dc2ccb5f5a4b6c72fd29f7f88fc791e692c725ded9",
+  ".github/ISSUE_TEMPLATE/viaissue-form-chapter-delete.yml": "00b206373c7ceae7f29d687faec869322cef1ac1857ee5e34566133917e7cce8",
+  ".github/ISSUE_TEMPLATE/viaissue-form-chapter-update.yml": "a31c5bc3e723197a805581d8c978d1612aea8d3dd596a32d5d01f3f07e2e2477",
+  ".github/ISSUE_TEMPLATE/viaissue-form-section-add.yml": "3d54d88af654cdb40a92da0819e6e1b87ad772231811ea5af24a7c635d6c6af8",
+  ".github/ISSUE_TEMPLATE/viaissue-form-section-delete.yml": "584472c73790cb90c72c545cd7b2b3e82501dfc11c26c92bbaeee324ed34b594",
+  ".github/ISSUE_TEMPLATE/viaissue-form-section-update.yml": "c872f37a6013e44f75bc321b6a32a4577a893393747967ea9979ec9da702d7d6",
+  ".github/ISSUE_TEMPLATE/viaissue-form-series-add.yml": "cd5b24f44d46d4768e57360bca6c9a57287b7bfa3e41bb979edb7cd179f906af",
+  ".github/ISSUE_TEMPLATE/viaissue-form-series-delete.yml": "c44db4999a4ab5cb87359e1d1ac45978ee48054fd74a7c0ff48600b0e69ad534",
+  ".github/ISSUE_TEMPLATE/viaissue-form-series-update.yml": "9cc04468b21c845b03e4f7f6b31e0efe07fcc7587c968a1cf5f17932a18a9aaf",
+  ".github/ISSUE_TEMPLATE/viaissue-json.md": "7c267f3259f8ddd79042e8ee498fede47e201295d81cf5f17ed4a61faf61d69b",
+  ".github/workflows/viaissue.yml": "bf24dbd32ea048cd46da7aa23c243689d5af2799d21bd7b23b00aec05ad3a20e"
+}

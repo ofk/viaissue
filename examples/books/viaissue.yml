@@ -1,0 +1,28 @@
+version: 1
+collections:
+  books:
+    file: data/books.json
+    schema: schemas/books.schema.json
+policy:
+  mode: trusted
+persistence:
+  strategy: commit
+forms:
+  series:
+    collection: books
+    target: ""
+    operations: [add, update, delete]
+    fields: [title]
+  chapter:
+    collection: books
+    target: "/*/chapters"
+    operations: [add, update, delete]
+    fields: [title]
+  section:
+    collection: books
+    target: "/*/chapters/*/sections"
+    operations: [add, update, delete]
+    fields: [title, body]
+    widgets:
+      title: input
+      body: textarea

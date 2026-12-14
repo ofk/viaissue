@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT
+git -C "$root" checkout-index --all --prefix="$snapshot/"
+cd "$snapshot"
+npm ci --ignore-scripts
+npm run check

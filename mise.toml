@@ -1,0 +1,18 @@
+[tools]
+node = "24.22.3"
+
+[tasks.setup]
+description = "Install locked npm dependencies and enable the Git hook"
+run = ["npm ci", "git config --local core.hooksPath .githooks"]
+
+[tasks.check]
+description = "Check formatting, lint, types, build and behavior"
+run = "npm run check"
+
+[tasks.test]
+description = "Build and run local tests"
+run = "npm test"
+
+[tasks."check:staged"]
+description = "Check a snapshot of the staged files"
+run = "sh .githooks/pre-commit"

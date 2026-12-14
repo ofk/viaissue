@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "collection": "books",
+  "revision": "a9396068dac0df6e4d63ed56367a7d99977fcbfecf78d47d4e50e0f10e992b32",
+  "patch": [
+    {
+      "op": "move",
+      "from": "/0/chapters/0/sections/1",
+      "path": "/0/chapters/0/sections/0"
+    },
+    {
+      "op": "move",
+      "from": "/0/chapters/1",
+      "path": "/0/chapters/0"
+    }
+  ]
+}

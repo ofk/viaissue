@@ -1,0 +1,55 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "array",
+  "items": { "$ref": "#/definitions/series" },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "series": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/definitions/id" },
+        "title": { "$ref": "#/definitions/title" },
+        "chapters": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/definitions/chapter" }
+        }
+      }
+    },
+    "chapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/definitions/id" },
+        "title": { "$ref": "#/definitions/title" },
+        "sections": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/definitions/section" }
+        }
+      }
+    },
+    "section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "body"],
+      "properties": {
+        "id": { "$ref": "#/definitions/id" },
+        "title": {
+          "type": "string",
+          "title": "Section heading",
+          "minLength": 1
+        },
+        "body": {
+          "type": "string",
+          "title": "Section body",
+          "description": "Markdown source for the section."
+        }
+      }
+    }
+  }
+}
