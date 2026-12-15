@@ -38,7 +38,7 @@ Paste the Markdown into a GitHub Issue for remote processing. `plan --json` incl
 After changing a schema or form definition, run `npx viaissue generate` and `npx viaissue validate`. Use `npx viaissue generate --check` in CI to detect stale output.
 
 - [Configuration, requests, and forms](docs/configuration.md)
-- [GitHub setup, approvals, and recovery](docs/github.md)
+- [GitHub configuration by repository type](docs/github.md#configuration-by-githubcom-environment)
 - [Example with series, chapters, and sections](examples/books/README.md)
 - [Architecture decisions](dev/adr/0001-foundation.md)
 
@@ -55,4 +55,4 @@ const { after } = await plan(currentBooks, booksSchema, request);
 
 ## Development
 
-Use `mise run setup` to install the locked dependencies and enable the staged-file hook. Run `mise run check` for formatting, lint, build and tests. The tests use local files and a fake GitHub API. Live GitHub.com, Enterprise Cloud and Enterprise Server runs are still unverified.
+Use `mise run setup` to install the locked dependencies and enable the staged-file hook. Run `mise run check` for formatting, lint, build and tests. The tests use local files and a fake GitHub API. GitHub.com verification covers direct commits in a Free private repository and PR merges with automatic Issue closure in a public repository. Enterprise Cloud and Enterprise Server live runs are unverified.
