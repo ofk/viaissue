@@ -6,17 +6,10 @@ Use Node.js 22 or later with npm. You can try ViaIssue with the [books example](
 
 ## Install and initialize
 
-The package is currently unpublished. From the ViaIssue source checkout, run:
+From the Git repository that will hold your data, install ViaIssue and initialize the project:
 
 ```sh
-npm ci
-npm pack
-```
-
-Then, from the repository that will hold your data, use the path to the tarball just created:
-
-```sh
-npm install -D /absolute/path/to/viaissue/viaissue-0.1.0.tgz
+npm install -D viaissue
 npx viaissue init
 npx viaissue scaffold data books
 npx viaissue generate
@@ -45,4 +38,16 @@ Use `-` to read request input from stdin, and `--root <directory>` to select a p
 
 ## Enable GitHub Actions
 
-Choose a persistence strategy and follow the [settings for your repository type](github.md#configuration-by-githubcom-environment). Commit the configuration, data, schemas, generated files, and npm lockfile to the default branch. Before npm publication, make the tarball available to the runner. For example, copy it into your repository and install it with a relative path so the lockfile resolves it in CI. After publication the registry install command will be `npm install -D viaissue`.
+Choose a persistence strategy and follow the [settings for your repository type](github.md#configuration-by-githubcom-environment). Commit the configuration, data, schemas, generated files, and npm lockfile to the default branch.
+
+## Build from source
+
+From a ViaIssue source checkout, preview a section edit in the sample project:
+
+```sh
+npm ci
+npm run build
+node dist/cli.js --root examples/books plan examples/books/requests/section-edit.md
+```
+
+For a source build, run `npm pack` in the ViaIssue checkout. Install the generated tarball with `npm install -D /path/to/package.tgz` in the repository that will hold the data. To use the tarball in GitHub Actions, keep it in that repository and install it using a relative path so the lockfile resolves it in CI.

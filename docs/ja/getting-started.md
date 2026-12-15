@@ -6,17 +6,10 @@ Node.js 22 以降と npm を使います。[書籍サンプル](../../examples/b
 
 ## インストールと初期化
 
-パッケージは未公開です。ViaIssue のソースをチェックアウトし、次を実行します。
+データを管理する Git リポジトリで ViaIssue をインストールし、プロジェクトを初期化します。
 
 ```sh
-npm ci
-npm pack
-```
-
-データを管理するリポジトリに移動し、作成した tarball のパスを指定します。
-
-```sh
-npm install -D /absolute/path/to/viaissue/viaissue-0.1.0.tgz
+npm install -D viaissue
 npx viaissue init
 npx viaissue scaffold data books
 npx viaissue generate
@@ -45,4 +38,16 @@ npx viaissue plan issue.md --json
 
 ## GitHub Actions を有効にする
 
-適用方式を選び、[リポジトリ種別ごとの設定](github.md#githubcom-の環境別設定)を行います。設定、データ、Schema、生成ファイル、npm ロックファイルを既定ブランチにコミットします。npm 公開前は、ランナーが tarball を取得できるようにしてください。たとえば tarball をリポジトリに配置して相対パスでインストールすると、CI でもロックファイルから解決できます。公開後は `npm install -D viaissue` でインストールできます。
+適用方式を選び、[リポジトリ種別ごとの設定](github.md#githubcom-の環境別設定)を行います。設定、データ、Schema、生成ファイル、npm ロックファイルを既定ブランチにコミットします。
+
+## ソースから試す
+
+ViaIssue のソースをチェックアウトしたディレクトリから、サンプルの節の編集をプレビューします。
+
+```sh
+npm ci
+npm run build
+node dist/cli.js --root examples/books plan examples/books/requests/section-edit.md
+```
+
+ソースから配布物を作る場合は、ViaIssue のチェックアウトで `npm pack` を実行します。データを管理するリポジトリで `npm install -D /path/to/package.tgz` を実行し、生成した tarball をインストールします。GitHub Actions で tarball を使う場合は、そのリポジトリに置いて相対パスでインストールすると、CI でもロックファイルから解決できます。

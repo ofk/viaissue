@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Git-backed data, writable through issues.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ofk/viaissue.git"
+  },
+  "homepage": "https://github.com/ofk/viaissue#readme",
+  "bugs": {
+    "url": "https://github.com/ofk/viaissue/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -18,6 +26,8 @@
   "files": [
     "dist",
     "README.ja.md",
+    "CHANGELOG.md",
+    "CHANGELOG.ja.md",
     "docs",
     "examples"
   ],
