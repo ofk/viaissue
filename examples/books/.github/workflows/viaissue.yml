@@ -22,14 +22,11 @@ jobs:
       format('refs/heads/{0}', github.event.repository.default_branch)) &&
       (github.event_name != 'issue_comment' || (!github.event.issue.pull_request
       && startsWith(github.event.comment.body, '/viaissue approve '))) &&
-      (github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.merged &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'viaissue/issue-')))
+      (github.event_name != 'push' && github.event_name != 'schedule')
     runs-on: ubuntu-latest
     concurrency:
       group: viaissue-${{ github.event.inputs.issue || github.event.issue.number ||
-        github.event.pull_request.head.ref || 'reconcile-all' }}
+        'reconcile-all' }}
       cancel-in-progress: false
     permissions:
       contents: write
