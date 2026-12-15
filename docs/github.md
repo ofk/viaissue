@@ -1,5 +1,7 @@
 # Operating ViaIssue on GitHub
 
+English · [日本語](ja/github.md)
+
 Use the repository's default branch for ViaIssue configuration, its generated workflows, and managed data. Commit the npm lockfile. The writer checks out that branch, installs locked dependencies with scripts disabled and uses the repository's `GITHUB_TOKEN`. The default job needs Contents and Issues write access. PR mode additionally requests Pull requests write access. [GitHub token authentication](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)
 
 ## Configuration by GitHub.com environment

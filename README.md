@@ -1,5 +1,7 @@
 # ViaIssue
 
+English · [日本語](README.ja.md)
+
 **Git-backed data, writable through issues.**
 
 ViaIssue lets contributors propose changes to Git-managed JSON through GitHub Issues or schema-driven Issue Forms. It validates each change against JSON Schema and applies approved requests through a commit or pull request. You can preview the same changes locally with the CLI.

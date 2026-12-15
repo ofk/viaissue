@@ -1,5 +1,7 @@
 # JavaScript and TypeScript library
 
+English · [日本語](ja/library.md)
+
 Use the library to prepare and validate change requests from another application. Request planning returns the proposed state and patch without writing files.
 
 ```ts

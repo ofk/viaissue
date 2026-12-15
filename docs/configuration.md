@@ -1,5 +1,7 @@
 # Configuration and requests
 
+English · [日本語](ja/configuration.md)
+
 Put `viaissue.yml` in the Git root. Use project-relative paths to JSON files. Every collection owns a distinct data file, and collections can share a schema. Draft-07, 2019-09, and 2020-12 JSON Schema and standard formats are supported. Bundle schema references within the schema file. Remote schema fetching is disabled.
 
 ```yaml

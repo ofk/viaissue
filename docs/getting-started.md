@@ -1,5 +1,7 @@
 # Getting started
 
+English · [日本語](ja/getting-started.md)
+
 Use Node.js 22 or later with npm. You can try ViaIssue with the [books example](../examples/books/README.md) or set it up in your own Git repository.
 
 ## Install and initialize

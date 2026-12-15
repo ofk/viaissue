@@ -1,5 +1,7 @@
 # Books example
 
+English · [日本語](README.ja.md)
+
 This collection stores series, chapters and sections in a single JSON file. The schema and config expose three separate Issue Forms without changing how the content is stored.
 
 From the ViaIssue source directory, build and inspect the example.
