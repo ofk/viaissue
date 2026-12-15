@@ -23,6 +23,27 @@ const journalPath = ".github/viaissue/generation-pending.json";
 const validPath =
   /^\.github\/(?:ISSUE_TEMPLATE\/viaissue-[a-z0-9-]+\.(?:yml|md)|workflows\/viaissue(?:-verify)?\.yml)$/;
 
+function runSteps() {
+  return [
+    {
+      uses: checkout,
+      with: {
+        ref: "${{ github.event.repository.default_branch || github.ref_name }}",
+        "persist-credentials": false,
+      },
+    },
+    {
+      uses: setupNode,
+      with: { "node-version": "24", "package-manager-cache": false },
+    },
+    { run: "npm ci --ignore-scripts" },
+    {
+      run: "./node_modules/.bin/viaissue github run",
+      env: { GITHUB_TOKEN: "${{ github.token }}" },
+    },
+  ];
+}
+
 function workflow(settings: Config) {
   const pr = settings.persistence?.strategy === "pull-request";
   return {
@@ -30,9 +51,14 @@ function workflow(settings: Config) {
     on: {
       issues: { types: ["opened", "edited", "reopened"] },
       issue_comment: { types: ["created"] },
-      ...(pr ? { pull_request_target: { types: ["closed"] } } : {}),
-      ...(settings.persistence?.autoMerge
-        ? { schedule: [{ cron: "23,53 * * * *" }] }
+      ...(pr
+        ? {
+            push: {
+              branches: ["**"],
+              paths: [".github/viaissue/receipts/*.json"],
+            },
+            schedule: [{ cron: "23,53 * * * *" }],
+          }
         : {}),
       workflow_dispatch: {
         inputs: {
@@ -51,12 +77,12 @@ function workflow(settings: Config) {
         if: [
           "(github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))",
           "(github.event_name != 'issue_comment' || (!github.event.issue.pull_request && startsWith(github.event.comment.body, '/viaissue approve ')))",
-          "(github.event_name != 'pull_request_target' || (github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'viaissue/issue-')))",
+          "(github.event_name != 'push' && github.event_name != 'schedule')",
         ].join(" && "),
         "runs-on": "ubuntu-latest",
         concurrency: {
           group:
-            "viaissue-${{ github.event.inputs.issue || github.event.issue.number || github.event.pull_request.head.ref || 'reconcile-all' }}",
+            "viaissue-${{ github.event.inputs.issue || github.event.issue.number || 'reconcile-all' }}",
           "cancel-in-progress": false,
         },
         permissions: {
@@ -64,25 +90,22 @@ function workflow(settings: Config) {
           issues: "write",
           ...(pr ? { "pull-requests": "write" } : {}),
         },
-        steps: [
-          {
-            uses: checkout,
-            with: {
-              ref: "${{ github.event.repository.default_branch || github.ref_name }}",
-              "persist-credentials": false,
-            },
-          },
-          {
-            uses: setupNode,
-            with: { "node-version": "24", "package-manager-cache": false },
-          },
-          { run: "npm ci --ignore-scripts" },
-          {
-            run: "./node_modules/.bin/viaissue github run",
-            env: { GITHUB_TOKEN: "${{ github.token }}" },
-          },
-        ],
+        steps: runSteps(),
       },
+      ...(pr
+        ? {
+            finalize: {
+              if: "github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))",
+              "runs-on": "ubuntu-latest",
+              concurrency: {
+                group: "viaissue-reconcile-all",
+                "cancel-in-progress": false,
+              },
+              permissions: { contents: "read", issues: "write" },
+              steps: runSteps(),
+            },
+          }
+        : {}),
     },
   };
 }

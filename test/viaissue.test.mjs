@@ -915,3 +915,30 @@ test("GitHub transport separates Enterprise REST and GraphQL endpoints", async (
     query: "{ viewer { login } }",
   });
 });
+
+test("automatic finalization closes only issues with a committed receipt", async (t) => {
+  const { context, state, issue, messages } = await githubProject(
+    t,
+    "open",
+    "pull-request",
+  );
+  assert.equal(
+    await runIssue(context, { issue: 2, receiptOnly: true }),
+    "ignored",
+  );
+  const directory = join(context.root, ".github", "viaissue", "receipts");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "1.json"), jsonText({ issue: 1 }));
+  assert.deepEqual(
+    await reconcileOpen(context, () => assert.fail("unexpected refresh"), true),
+    [{ issue: 1, result: "applied" }],
+  );
+  assert.equal(issue.state, "closed");
+  assert.equal(messages.length, 1);
+  assert.equal(state.commits, 0);
+  assert.equal(state.posts, 0);
+  assert.equal(
+    await runIssue(context, { issue: 2, receiptOnly: true }),
+    "ignored",
+  );
+});

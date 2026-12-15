@@ -46,6 +46,7 @@ export type Trigger = {
   approvalId?: number;
   reconcile?: boolean;
   quiet?: boolean;
+  receiptOnly?: boolean;
 };
 const writers = new Set(["admin", "maintain", "write"]);
 export const approvalPattern = /^\/viaissue approve ([a-f0-9]{64})$/;
@@ -246,6 +247,7 @@ export async function runIssue(context: Context, trigger: Trigger) {
   );
   if (receipt !== undefined) {
     await setupGitHub(context);
+    await context.verifyTracked?.([marker]);
     if (first.state === "open") {
       await notify(
         "ViaIssue applied this request. Its receipt is present on the default branch.",
@@ -255,6 +257,7 @@ export async function runIssue(context: Context, trigger: Trigger) {
     return "applied";
   }
   if (
+    trigger.receiptOnly ||
     first.state !== "open" ||
     !isIssueRequest(body) ||
     first.user?.type !== "User"

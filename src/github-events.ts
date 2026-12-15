@@ -22,6 +22,7 @@ const sha = /^[a-f0-9]{40}$/;
 export async function reconcileOpen(
   initial: Context,
   refresh: (head: string) => Promise<Context>,
+  receiptOnly = false,
 ) {
   const { api } = initial;
   const latest = await latestGitHub(api);
@@ -43,7 +44,7 @@ export async function reconcileOpen(
     for (const issue of rows) {
       if (issue.pull_request) continue;
       if (
-        isIssueRequest(issue.body ?? "") ||
+        (!receiptOnly && isIssueRequest(issue.body ?? "")) ||
         (await read(
           snapshot.root,
           receiptFile(issueNumber(issue.number)),
@@ -63,8 +64,9 @@ export async function reconcileOpen(
       if (sha !== snapshot.head) snapshot = await refresh(sha);
       const result = await runIssue(snapshot, {
         issue,
-        reconcile: true,
+        reconcile: !receiptOnly,
         quiet: true,
+        receiptOnly,
       });
       results.push({ issue, result });
     } catch (error) {
@@ -78,7 +80,7 @@ export async function reconcileOpen(
   return results;
 }
 
-export async function githubReconcileAll(root: string) {
+export async function githubReconcileAll(root: string, receiptOnly = false) {
   try {
     const first = githubContext(root);
     const server = new URL(
@@ -127,13 +129,17 @@ export async function githubReconcileAll(root: string) {
     };
     try {
       execute("init", "--quiet", "--template=");
-      return await reconcileOpen(first, async (head) => {
-        if (!sha.test(head))
-          throw new Error("Invalid default-branch commit ID");
-        execute("fetch", "--quiet", "--no-tags", "--depth=1", url, head);
-        execute("checkout", "--quiet", "--detach", head);
-        return githubContext(temporary);
-      });
+      return await reconcileOpen(
+        first,
+        async (head) => {
+          if (!sha.test(head))
+            throw new Error("Invalid default-branch commit ID");
+          execute("fetch", "--quiet", "--no-tags", "--depth=1", url, head);
+          execute("checkout", "--quiet", "--detach", head);
+          return githubContext(temporary);
+        },
+        receiptOnly,
+      );
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
@@ -152,12 +158,13 @@ function githubError(error: unknown) {
 }
 
 interface Event {
+  ref?: string;
+  deleted?: boolean;
   action?: string;
   issue?: { number?: number; pull_request?: unknown };
   comment?: { id: number; body: string };
   inputs?: { issue?: string | number };
   pull_request?: {
-    merged?: boolean;
     base: { sha: string; ref: string };
     head: { ref: string; sha?: string; repo?: { full_name: string } };
   };
@@ -253,14 +260,23 @@ export async function githubRun(root: string, explicitIssue?: number) {
     explicitIssue === undefined && eventName !== "schedule"
       ? await githubEvent()
       : undefined;
+  const receiptOnly = eventName === "schedule" || eventName === "push";
+  if (
+    eventName === "push" &&
+    (!event?.repository?.default_branch ||
+      event.deleted ||
+      event.ref !== `refs/heads/${event.repository.default_branch}`)
+  ) {
+    return "ignored";
+  }
   let trigger: Trigger;
   if (
-    eventName === "schedule" ||
+    receiptOnly ||
     (eventName === "workflow_dispatch" &&
       explicitIssue === undefined &&
       !event?.inputs?.issue)
   ) {
-    const results = await githubReconcileAll(root);
+    const results = await githubReconcileAll(root, receiptOnly);
     console.log(jsonText(results));
     if (results.some((item) => item.result === "failed")) {
       throw new Error(
@@ -289,26 +305,6 @@ export async function githubRun(root: string, explicitIssue?: number) {
       issue: issueNumber(event.issue?.number),
       approvalId: issueNumber(event.comment?.id),
     };
-  } else if (
-    eventName === "pull_request_target" &&
-    event?.action === "closed" &&
-    event.pull_request?.merged &&
-    event.pull_request.head.repo?.full_name === process.env.GITHUB_REPOSITORY &&
-    event.pull_request.base.ref === event.repository?.default_branch
-  ) {
-    const match = event.pull_request.head.ref.match(/^viaissue\/issue-(\d+)$/);
-    if (!match) return "ignored";
-    trigger = { issue: issueNumber(match[1]) };
-    try {
-      await read(root, receiptFile(trigger.issue));
-    } catch (error) {
-      if (
-        status(error) === 404 ||
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      )
-        return "ignored";
-      throw error;
-    }
   } else return "ignored";
   const context = githubContext(root);
   try {
